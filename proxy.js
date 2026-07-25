@@ -790,7 +790,11 @@ const server = http.createServer((req, res) => {
             }
           }
         }
-        delete masked['admin-password'];
+        // Show admin-password as '******' (masked) so UI knows it's set,
+        // but the real value is never exposed.
+        if (typeof masked['admin-password'] === 'string' && masked['admin-password']) {
+          masked['admin-password'] = '******';
+        }
         return sendJSON(res, 200, masked);
       } catch (err) {
         return sendJSON(res, 500, { error: 'Failed to read config: ' + err.message });
@@ -903,14 +907,15 @@ const server = http.createServer((req, res) => {
         // password and resolve masked api-keys.
         const currentCfg = JSON.parse(stripJsonComments(fs.readFileSync(CONFIG_PATH, 'utf-8')));
 
-        // Verify admin password
+        // Verify admin password (typed in UI modal, sent as save-verify-password)
         const expectedPassword = currentCfg['admin-password'] || DEFAULTS['admin-password'];
-        const providedPassword = parsed['admin-password'];
-        if (!providedPassword || providedPassword !== expectedPassword) {
+        const verifyPassword = parsed['save-verify-password'];
+        delete parsed['save-verify-password'];  // never save this transient field
+        if (!verifyPassword || verifyPassword !== expectedPassword) {
           log('warn', `Config save rejected — invalid admin password from ${getSourceIp(req)}`);
           return sendJSON(res, 403, { error: 'Invalid admin password' });
         }
-        // Preserve admin-password verbatim (cannot be changed via UI flow)
+        // Preserve admin-password from disk (editor shows '******' — always restore real)
         parsed['admin-password'] = expectedPassword;
 
         // Validate minimum structure

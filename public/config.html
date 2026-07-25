@@ -93,6 +93,16 @@ textarea#editor::selection{background:rgba(59,130,246,.3)}
 .cli-env .v{color:var(--green)}
 .cli-file{color:var(--muted);font-size:.8rem;margin-bottom:.4rem}
 .cli-notes{color:var(--dim);font-size:.82rem;line-height:1.5}
+
+/* ── Password modal ────────────────── */
+.modal-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center;z-index:1000;backdrop-filter:blur(2px)}
+.modal-overlay.show{display:flex}
+.modal-box{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:1.5rem;min-width:340px;max-width:90vw;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+.modal-box h3{font-size:1rem;font-weight:700;margin-bottom:.25rem;color:var(--text)}
+.modal-box p{font-size:.82rem;color:var(--dim);margin-bottom:1rem}
+.modal-box input[type=password]{width:100%;padding:.5rem .75rem;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:.9rem;margin-bottom:1rem;outline:none;font-family:inherit}
+.modal-box input[type=password]:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(59,130,246,.2)}
+.modal-actions{display:flex;gap:.5rem;justify-content:flex-end}
 </style>
 </head>
 <body>
@@ -173,6 +183,18 @@ textarea#editor::selection{background:rgba(59,130,246,.3)}
 
 <div class="toast" id="toast"></div>
 
+<div class="modal-overlay" id="passwordModal">
+  <div class="modal-box">
+    <h3>请输入管理员密码</h3>
+    <p>保存配置需要验证管理员密码。要修改密码请直接编辑 <code>config.json</code>。</p>
+    <input type="password" id="passwordInput" placeholder="Admin password" autocomplete="off" />
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="closePasswordModal()">取消</button>
+      <button class="btn btn-primary" onclick="submitSave()">保存</button>
+    </div>
+  </div>
+</div>
+
 <script>
 const editor = document.getElementById('editor');
 const validation = document.getElementById('validation');
@@ -193,9 +215,26 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
-  // Require admin password before saving
-  const password = prompt('请输入管理员密码以保存配置:');
-  if (!password) return;  // user canceled or left empty
+  // Open modal with type=password input (no plaintext on screen)
+  const modal = document.getElementById('passwordModal');
+  modal.classList.add('show');
+  const input = document.getElementById('passwordInput');
+  input.value = '';
+  setTimeout(() => input.focus(), 50);
+}
+
+function closePasswordModal() {
+  document.getElementById('passwordModal').classList.remove('show');
+}
+
+async function submitSave() {
+  const password = document.getElementById('passwordInput').value;
+  if (!password) {
+    showToast('请输入密码', 'error');
+    document.getElementById('passwordInput').focus();
+    return;
+  }
+  closePasswordModal();
 
   const btn = document.getElementById('saveBtn');
   btn.disabled = true;
@@ -203,7 +242,9 @@ async function saveConfig() {
 
   try {
     const parsed = JSON.parse(editor.value);
-    parsed['admin-password'] = password;  // include for server verification
+    // Send password in a separate field for verification; admin-password in
+    // editor is '******' (masked) — server preserves the real value from disk.
+    parsed['save-verify-password'] = password;
 
     const res = await fetch('/api/config', {
       method: 'PUT',
@@ -217,7 +258,7 @@ async function saveConfig() {
     }
 
     showToast('Config saved successfully', 'success');
-    await loadConfig();  // reload (keys re-masked server-side)
+    await loadConfig();  // reload (keys re-masked, password re-masked server-side)
   } catch (err) {
     if (err instanceof SyntaxError) {
       showToast('Invalid JSON: ' + err.message, 'error');
@@ -230,6 +271,17 @@ async function saveConfig() {
     btn.textContent = 'Save';
   }
 }
+
+// Modal keyboard: Enter = save, Escape = cancel
+document.getElementById('passwordInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); submitSave(); }
+  if (e.key === 'Escape') { e.preventDefault(); closePasswordModal(); }
+});
+
+// Close modal by clicking outside the box
+document.getElementById('passwordModal').addEventListener('click', (e) => {
+  if (e.target.id === 'passwordModal') closePasswordModal();
+});
 
 async function resetConfig() {
   await loadConfig();
