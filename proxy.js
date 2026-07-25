@@ -83,14 +83,25 @@ const DEFAULTS = {
   'p0-reset-interval-seconds': 600,
   logDebug: false,
   textOnlyModels: ['deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-v3.2'],
+  // Auto-restart watchdog: if upstream connection errors persist this many
+  // minutes without any successful response, respawn the proxy process.
+  // 0 = disabled. Restart is throttled to once per window.
+  'auto-restart-on-error-minutes': 5,
+  // Admin password for Web UI config save. Override in config.json.
+  // Frontend prompts for this password before allowing PUT /api/config.
+  'admin-password': '112233',
   providers: [],
 };
 
+// ─── Config cache (refreshed by watchConfig on file change) ──────
+let cachedConfig = null;
+
 // ═══════════════════════════════════════════════════════════════════
-//  CONFIG LOADING
+//  CONFIG LOADING (cached — disk read only when file changes)
 // ═══════════════════════════════════════════════════════════════════
 
 function loadConfig() {
+  if (cachedConfig) return cachedConfig;
   let fileCfg = {};
   try {
     fileCfg = JSON.parse(stripJsonComments(fs.readFileSync(CONFIG_PATH, 'utf-8')));
@@ -111,7 +122,9 @@ function loadConfig() {
       if (Array.isArray(p['openai-models'])) p['openai-models'] = p['openai-models'].map(m => typeof m === 'string' ? m.trim() : m);
     }
   }
-  return { ...DEFAULTS, ...fileCfg };
+  const result = { ...DEFAULTS, ...fileCfg };
+  cachedConfig = result;
+  return result;
 }
 
 /** Remove // comments from JSON */
@@ -180,6 +193,113 @@ const state = {
   /** Last config providers hash — for detecting config changes */
   lastConfigHash: '',
 };
+
+// ─── Auto-restart watchdog ───────────────────────────────────────
+// Tracks the longest current streak of upstream connection errors (socket hang
+// up, ECONNRESET, timeout) without any successful response. If the streak
+// exceeds `auto-restart-on-error-minutes`, the proxy respawns itself.
+const watchdog = {
+  /** Timestamp (ms) when the current error streak started; null if no streak */
+  errorStreakStart: null,
+  /** Timestamp (ms) of the last connection error — used to detect "still failing" */
+  lastErrorTime: 0,
+  /** Guard: once a restart is triggered, suppress further triggers */
+  restartTriggered: false,
+  /** Timestamp (ms) of the last successful (2xx) upstream response */
+  lastSuccessTime: 0,
+};
+
+/** Record a successful upstream response — breaks the error streak */
+function recordUpstreamSuccess() {
+  watchdog.errorStreakStart = null;
+  watchdog.lastSuccessTime = Date.now();
+}
+
+/**
+ * Record an upstream connection error / timeout.
+ * Checks if the error streak has persisted long enough to trigger auto-restart.
+ */
+function recordUpstreamConnectionError() {
+  const now = Date.now();
+  watchdog.lastErrorTime = now;
+  if (watchdog.errorStreakStart === null) {
+    watchdog.errorStreakStart = now;
+  }
+  checkAutoRestart();
+}
+
+/** Check if the current error streak warrants an auto-restart */
+function checkAutoRestart() {
+  const cfg = loadConfig();
+  const restartMinutes = cfg['auto-restart-on-error-minutes'];
+  if (!restartMinutes || restartMinutes <= 0) return;        // disabled
+  if (watchdog.restartTriggered) return;                      // already shutting down
+  if (watchdog.errorStreakStart === null) return;             // no active streak
+
+  // Only restart if errors are still recent (within last 2 min) — if traffic
+  // stopped and no new errors arrive, the proxy may have recovered on its own
+  // and we shouldn't restart during an idle period.
+  const now = Date.now();
+  if (now - watchdog.lastErrorTime > 2 * 60 * 1000) return;
+
+  const elapsedMs = now - watchdog.errorStreakStart;
+  if (elapsedMs >= restartMinutes * 60 * 1000) {
+    triggerAutoRestart(restartMinutes, elapsedMs);
+  }
+}
+
+/** Periodic watchdog tick — catches streaks even without new errors arriving */
+function watchdogTick() {
+  checkAutoRestart();
+}
+
+/** Respawn the proxy process (detached) and exit the current one */
+function triggerAutoRestart(restartMinutes, elapsedMs) {
+  watchdog.restartTriggered = true;
+  const elapsedMin = Math.round(elapsedMs / 60000);
+  log('error', `⚠ Upstream connection errors persisted ${elapsedMin}min (threshold ${restartMinutes}min) — auto-restarting proxy`);
+
+  try {
+    if (state.p0ResetTimer) clearInterval(state.p0ResetTimer);
+    if (watchdogTimer) clearInterval(watchdogTimer);
+  } catch { /* ignore */ }
+
+  let finalized = false;
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
+    // Wait briefly for OS to release the port, then spawn new process
+    setTimeout(() => {
+      try {
+        const child = require('child_process').spawn(process.argv[0], [path.join(PROXY_DIR, 'proxy.js')], {
+          detached: true,
+          stdio: 'ignore',
+          cwd: PROXY_DIR,
+          env: process.env,
+        });
+        child.unref();
+        log('ok', `Auto-restart spawned detached PID ${child.pid} — current process exiting`);
+      } catch (e) {
+        log('error', `Auto-restart spawn failed: ${e.message}`);
+      }
+      process.exit(0);
+    }, 300);
+  };
+
+  try {
+    server.close(() => {
+      log('info', 'Server closed gracefully — preparing restart');
+      finalize();
+    });
+  } catch {
+    finalize();
+  }
+  // Safety timeout: force finalize after 10s even if in-flight requests linger
+  setTimeout(finalize, 10000);
+}
+
+// Watchdog periodic check (every 60s)
+let watchdogTimer = null;
 
 /** Compute a simple hash of provider config to detect changes */
 function configHash(config) {
@@ -471,6 +591,21 @@ function sendJSON(res, statusCode, data) {
   res.end(JSON.stringify(data, null, 2));
 }
 
+/** Write to a response stream safely — no throw if client disconnected */
+function safeWrite(res, data) {
+  if (!res || res.writableEnded || res.destroyed) return false;
+  try { return res.write(data); } catch { return false; }
+}
+
+/** End a response stream safely — no throw if already ended */
+function safeEnd(res, data) {
+  if (!res || res.writableEnded || res.destroyed) return;
+  try {
+    if (data !== undefined) res.end(data);
+    else res.end();
+  } catch { /* already ended */ }
+}
+
 // ═══════════════════════════════════════════════════════════════════
 //  MULTI-CLI HELPERS
 // ═══════════════════════════════════════════════════════════════════
@@ -487,6 +622,24 @@ function getAllModels(config) {
 function maskKey(key) {
   if (!key || key.length <= 10) return '***';
   return key.slice(0, 6) + '***' + key.slice(-4);
+}
+
+/** Mask source IP: show last two octets, mask first two (e.g. 192.168.21.190 → *.*.21.190) */
+function maskIp(ip) {
+  if (!ip) return '?';
+  // Strip ::ffff: prefix (IPv4-mapped IPv6)
+  ip = ip.replace(/^::ffff:/, '');
+  const parts = ip.split('.');
+  if (parts.length === 4) return '*.*.' + parts[2] + '.' + parts[3];
+  return ip; // IPv6 or unexpected format — return as-is
+}
+
+/** Get masked source IP from a request object */
+function getSourceIp(req) {
+  const raw = (req.socket && req.socket.remoteAddress) ||
+              (req.connection && req.connection.remoteAddress) ||
+              '';
+  return maskIp(raw);
 }
 
 /** Format target details for logging */
@@ -622,12 +775,23 @@ const server = http.createServer((req, res) => {
         recoverySeconds: config['limiter-recovery-seconds'] || 300,
       });
     }
-    // Read config API
+    // Read config API (raw file content; api-keys masked, admin-password stripped)
     if (pathname === '/api/config') {
       try {
+        // Return RAW file config (not merged with DEFAULTS) so the editor shows
+        // exactly what's on disk and saving doesn't pollute config.json with
+        // default-derived fields.
         const raw = fs.readFileSync(CONFIG_PATH, 'utf-8');
-        const data = JSON.parse(raw);
-        return sendJSON(res, 200, data);
+        const masked = JSON.parse(stripJsonComments(raw));
+        if (Array.isArray(masked.providers)) {
+          for (const p of masked.providers) {
+            if (typeof p['api-key'] === 'string') {
+              p['api-key'] = maskKey(p['api-key']);
+            }
+          }
+        }
+        delete masked['admin-password'];
+        return sendJSON(res, 200, masked);
       } catch (err) {
         return sendJSON(res, 500, { error: 'Failed to read config: ' + err.message });
       }
@@ -726,7 +890,7 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  // ── Write config API ──
+  // ── Write config API (requires admin-password) ──
   if (req.method === 'PUT' && pathname === '/api/config') {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -734,6 +898,20 @@ const server = http.createServer((req, res) => {
       try {
         const body = Buffer.concat(chunks).toString('utf-8');
         const parsed = JSON.parse(body);
+
+        // Read current config directly from disk (bypass cache) to verify
+        // password and resolve masked api-keys.
+        const currentCfg = JSON.parse(stripJsonComments(fs.readFileSync(CONFIG_PATH, 'utf-8')));
+
+        // Verify admin password
+        const expectedPassword = currentCfg['admin-password'] || DEFAULTS['admin-password'];
+        const providedPassword = parsed['admin-password'];
+        if (!providedPassword || providedPassword !== expectedPassword) {
+          log('warn', `Config save rejected — invalid admin password from ${getSourceIp(req)}`);
+          return sendJSON(res, 403, { error: 'Invalid admin password' });
+        }
+        // Preserve admin-password verbatim (cannot be changed via UI flow)
+        parsed['admin-password'] = expectedPassword;
 
         // Validate minimum structure
         if (!parsed.providers || !Array.isArray(parsed.providers)) {
@@ -745,29 +923,29 @@ const server = http.createServer((req, res) => {
           if (!p['api-key']) return sendJSON(res, 400, { error: `Provider P${i}: missing "api-key"` });
         }
 
-        // Merge: if an api-key looks masked (contains ***), preserve the original
-        // from the current config so reordering / editing doesn't destroy keys.
-        // Match by base-url (not index) so reordering providers is safe.
-        try {
-          const currentCfg = JSON.parse(stripJsonComments(fs.readFileSync(CONFIG_PATH, 'utf-8')));
-          const currentProviders = currentCfg.providers || [];
-          for (const p of parsed.providers) {
-            if (typeof p['api-key'] === 'string' && p['api-key'].includes('***')) {
-              const matched = currentProviders.find(
-                cp => cp['base-url'] === p['base-url']
-              );
-              if (matched) {
-                p['api-key'] = matched['api-key'];
-              }
-            }
+        // Restore masked api-keys from current config so saving the masked
+        // display value doesn't overwrite the real key. Match by the masked
+        // VALUE (first6+last4) — robust to providers sharing the same base-url
+        // and to reordering. (Matching by base-url alone collides when multiple
+        // providers use the same upstream URL, corrupting keys on save.)
+        const maskedToReal = new Map();
+        for (const cp of currentCfg.providers || []) {
+          if (typeof cp['api-key'] === 'string' && cp['api-key']) {
+            const m = maskKey(cp['api-key']);
+            if (!maskedToReal.has(m)) maskedToReal.set(m, cp['api-key']);
           }
-        } catch {
-          // If current config can't be read, just save as-is
+        }
+        for (const p of parsed.providers) {
+          if (typeof p['api-key'] === 'string' && p['api-key'].includes('***')) {
+            const real = maskedToReal.get(p['api-key']);
+            if (real) p['api-key'] = real;
+          }
         }
 
         // Write config
         fs.writeFileSync(CONFIG_PATH, JSON.stringify(parsed, null, 2) + '\n', 'utf-8');
-        log('ok', 'Config updated via Web UI (llm-team-proxy-switcher)');
+        cachedConfig = null;  // invalidate cache so next loadConfig re-reads from disk
+        log('ok', `Config updated via Web UI from ${getSourceIp(req)}`);
         return sendJSON(res, 200, { status: 'ok', message: 'Config saved' });
       } catch (err) {
         if (err instanceof SyntaxError) {
@@ -854,7 +1032,7 @@ function handleCountTokens(req, res, body) {
 
   const inputTokens = Math.max(1, Math.ceil(charCount / 4));
 
-  log('request', `count_tokens → ${inputTokens} tokens (estimated)`);
+  log('request', `count_tokens → ${inputTokens} tokens (estimated) [${getSourceIp(req)}]`);
   sendJSON(res, 200, {
     input_tokens: inputTokens,
   });
@@ -983,7 +1161,7 @@ function extractResponsesMessageContent(item) {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
     return content
-      .filter(p => p.type === 'input_text' && p.text != null)
+      .filter(p => (p.type === 'input_text' || p.type === 'output_text') && p.text != null)
       .map(p => p.text)
       .join('');
   }
@@ -1051,79 +1229,6 @@ function chatResponseToResponses(chatResponse, requestBody) {
   return result;
 }
 
-/**
- * Convert Chat Completions streaming chunk to Responses API streaming events
- */
-function chatStreamChunkToResponses(chunk, requestId) {
-  const events = [];
-  const ts = Math.floor(Date.now() / 1000);
-
-  if (!chunk.choices || chunk.choices.length === 0) {
-    // Usage-only chunk or done
-    if (chunk.usage) {
-      events.push({ type: 'response.completed', response: { id: requestId, usage: chunk.usage } });
-    }
-    return events;
-  }
-
-  const choice = chunk.choices[0];
-  const delta = choice.delta || {};
-
-  // Response created event (first chunk)
-  if (chunk.choices[0].index === 0 && !chunk._sentCreated) {
-    events.push({
-      type: 'response.created',
-      response: { id: requestId, object: 'response', created_at: ts, model: chunk.model, output: [], status: 'in_progress' }
-    });
-    events.push({
-      type: 'response.in_progress',
-      response: { id: requestId, object: 'response', created_at: ts, model: chunk.model, output: [], status: 'in_progress' }
-    });
-    chunk._sentCreated = true;
-  }
-
-  // Content delta
-  if (delta.content != null && delta.content !== '') {
-    events.push({
-      type: 'response.output_text.delta',
-      delta: delta.content,
-      item_id: 'msg_' + requestId,
-      output_index: 0,
-      content_index: 0
-    });
-  }
-
-  // Tool call arguments delta
-  if (delta.tool_calls && delta.tool_calls.length > 0) {
-    for (const tc of delta.tool_calls) {
-      if (tc.function?.arguments) {
-        events.push({
-          type: 'response.function_call_arguments.delta',
-          delta: tc.function.arguments,
-          item_id: tc.id || '',
-          output_index: 0
-        });
-      }
-    }
-  }
-
-  // Finish reason
-  if (choice.finish_reason != null) {
-    events.push({
-      type: 'response.output_text.done',
-      item_id: 'msg_' + requestId,
-      output_index: 0,
-      content_index: 0
-    });
-    events.push({
-      type: 'response.completed',
-      response: { id: requestId, object: 'response', created_at: ts, model: chunk.model, output: [], status: 'completed' }
-    });
-  }
-
-  return events;
-}
-
 // ═══════════════════════════════════════════════════════════════════
 //  PROXY LOGIC
 // ═══════════════════════════════════════════════════════════════════
@@ -1159,9 +1264,9 @@ function handleProxyRequest(clientReq, clientRes, body, attempt) {
   const originalModel = rawModel.includes('/') ? rawModel.split('/').pop() : rawModel;
   if (target.model !== originalModel) {
     parsed.model = target.model;
-    log('request', `${rawModel} → ${target.model} [P${target.providerIndex}] key=${maskKey(target.apiKey)}`);
+    log('request', `${rawModel} → ${target.model} [P${target.providerIndex}] key=${maskKey(target.apiKey)} [${getSourceIp(clientReq)}]`);
   } else {
-    log('request', `[${attempt + 1}] ${clientReq.method} ${clientReq.url} model=${target.model} [P${target.providerIndex}] key=${maskKey(target.apiKey)}`);
+    log('request', `[${attempt + 1}] ${clientReq.method} ${clientReq.url} model=${target.model} [P${target.providerIndex}] key=${maskKey(target.apiKey)} [${getSourceIp(clientReq)}]`);
   }
 
   // Strip Claude Code-specific fields that non-Anthropic upstreams (e.g. LiteLLM) don't understand
@@ -1185,6 +1290,9 @@ function handleProxyRequest(clientReq, clientRes, body, attempt) {
     sanitizeTextOnlyRequest(bodyToSanitize, config);
     if (convertedBody) convertedBody = bodyToSanitize;
   }
+
+  // Deduplicate tool_call_id across messages (fixes CC Switch / LiteLLM conversion bugs)
+  deduplicateToolCallIds(convertedBody || parsed);
 
   const newBody = Buffer.from(JSON.stringify(convertedBody || parsed), 'utf-8');
   proxyToUpstream(clientReq, clientRes, newBody, originalModel, target, config, attempt, isResponsesApi, modifiedUrl);
@@ -1226,10 +1334,21 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
   // Build headers — forward all except host, inject provider's API key
   let headers = { ...clientReq.headers };
   delete headers.host;
-  // Strip Anthropic-specific headers that may cause compatibility issues
-  // with non-Anthropic upstreams (e.g. LiteLLM)
-  delete headers['anthropic-beta'];
-  delete headers['anthropic-version'];
+  // Strip Anthropic-specific headers only for non-Anthropic destinations.
+  // OpenAI-format providers (and LiteLLM) don't understand these and may reject.
+  // For /v1/messages → Anthropic upstream, keep them (required header).
+  if (!pathForUpstream.startsWith('/v1/messages')) {
+    delete headers['anthropic-beta'];
+    delete headers['anthropic-version'];
+  }
+  // Strip hop-by-hop / compression headers that break streaming & protocol:
+  //  - accept-encoding: upstream would return gzip, but we parse SSE as text → corrupt
+  //  - transfer-encoding: we set content-length below; having both violates HTTP/1.1
+  //    and causes some servers (vLLM) to hang up the connection
+  delete headers['accept-encoding'];
+  delete headers['content-encoding'];
+  delete headers['transfer-encoding'];
+  delete headers['content-length'];
   headers['content-length'] = String(body.length);
   headers = injectApiKey(headers, target.apiKey);
 
@@ -1320,12 +1439,17 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
         // Reset 401 counter on success
         if (finalStatusCode >= 200 && finalStatusCode < 300) {
           reset401Count(target.key);
+          recordUpstreamSuccess();
+        } else if (finalStatusCode >= 400) {
+          // Log upstream error body for diagnosis (truncated to avoid log spam)
+          const errText = finalBody.toString('utf-8').slice(0, 500);
+          log('warn', `  Upstream error ${finalStatusCode} from ${targetLabel(target, config)}: ${errText}`);
         }
         const responseHeaders = { ...upstreamRes.headers };
         responseHeaders['content-length'] = String(finalBody.length);
         clientRes.writeHead(finalStatusCode, responseHeaders);
         clientRes.end(finalBody);
-        log('response', `${finalStatusCode} ${targetLabel(target, config)} (${finalBody.length}B)`);
+        log('response', `${finalStatusCode} ${targetLabel(target, config)} (${finalBody.length}B) [${getSourceIp(clientReq)}]`);
       });
       return;
     }
@@ -1336,13 +1460,14 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
 
   // Connection error
   upstreamReq.on('error', (err) => {
-    log('error', `Upstream connection error: ${err.message}`);
+    log('error', `Upstream connection error: ${err.message} [${targetLabel(target, config)} → ${fullUrl}]`);
+    recordUpstreamConnectionError();
     if (!clientRes.headersSent && attempt < config.maxRetries) {
       markTargetCooled(target.key, config);
       const next = resolveTarget(config, detectFormat(clientReq.url));
       if (next && next.key !== target.key) {
         log('retry', `Connection failed, retrying with ${targetLabel(next, config)}...`);
-        retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt);
+        retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
         return;
       }
     }
@@ -1355,7 +1480,8 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
   });
 
   upstreamReq.on('timeout', () => {
-    log('warn', 'Upstream request timeout');
+    log('warn', `Upstream request timeout after ${config.requestTimeoutMs}ms [${targetLabel(target, config)} → ${fullUrl}]`);
+    recordUpstreamConnectionError();
     upstreamReq.destroy();
     if (!clientRes.headersSent) {
       clientRes.writeHead(504, { 'Content-Type': 'application/json' });
@@ -1439,7 +1565,21 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
           return;
         }
       }
+      log('warn', `  Upstream error 400 from ${targetLabel(target, config)}: ${resBody.toString('utf-8').slice(0, 500)}`);
       clientRes.writeHead(400, upstreamRes.headers);
+      clientRes.end(resBody);
+    });
+    return;
+  }
+
+  // Other 4xx/5xx errors before stream starts — log body and forward
+  if (upstreamRes.statusCode >= 400 && !SWITCH_STATUS_CODES.has(upstreamRes.statusCode)) {
+    const chunks = [];
+    upstreamRes.on('data', (c) => chunks.push(c));
+    upstreamRes.on('end', () => {
+      const resBody = Buffer.concat(chunks);
+      log('warn', `  Upstream error ${upstreamRes.statusCode} from ${targetLabel(target, config)}: ${resBody.toString('utf-8').slice(0, 500)}`);
+      clientRes.writeHead(upstreamRes.statusCode, upstreamRes.headers);
       clientRes.end(resBody);
     });
     return;
@@ -1454,9 +1594,11 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
     'Transfer-Encoding': 'chunked',
   };
   clientRes.writeHead(upstreamRes.statusCode, streamHeaders);
+  // Stream started successfully (past all error checks) — break error streak
+  recordUpstreamSuccess();
 
   // For Responses API streaming conversion
-  let sseBuffer = '';
+  let sseBuffer = Buffer.alloc(0);
   const reqId = responseId || generateId('resp_', 12);
   let upstreamChunkCount = 0;
   let upstreamContentReceived = false;
@@ -1490,21 +1632,22 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
   upstreamRes.on('data', (chunk) => {
     if (!isResponsesApi) {
       // Pass through as-is for non-Responses API
-      clientRes.write(chunk);
+      safeWrite(clientRes, chunk);
       return;
     }
 
-    // Convert Chat Completions SSE to Responses API SSE
-    const chunkStr = chunk.toString('utf-8');
-    sseBuffer += chunkStr;
+    // Buffer raw bytes, split on \n (0x0A), decode each line as UTF-8.
+    // (String-based buffering corrupts multibyte chars split across chunks.)
+    sseBuffer = Buffer.concat([sseBuffer, chunk]);
     upstreamChunkCount++;
 
-    // Process complete SSE lines
-    const lines = sseBuffer.split('\n');
-    sseBuffer = lines.pop() || ''; // Keep incomplete line in buffer
-
-    for (const line of lines) {
-      const trimmed = line.trim();
+    // Process complete SSE lines (Buffer-based)
+    let newlineIdx;
+    while ((newlineIdx = sseBuffer.indexOf(0x0A)) !== -1) {
+      const lineBuf = sseBuffer.slice(0, newlineIdx);
+      sseBuffer = sseBuffer.slice(newlineIdx + 1);
+      const lineStr = lineBuf.toString('utf-8');
+      const trimmed = lineStr.trim();
       if (!trimmed || trimmed.startsWith(':')) continue; // Skip empty lines and comments
 
       if (trimmed.startsWith('data: ')) {
@@ -1512,7 +1655,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
         if (data === '[DONE]') {
           // Handle [DONE] - always try to emit completion (guard prevents duplicates)
           emitCompleted(clientRes, reqId, streamState);
-          clientRes.write('data: [DONE]\n\n');
+          safeWrite(clientRes, 'data: [DONE]\n\n');
           continue;
         }
 
@@ -1747,7 +1890,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
           }
         } catch (e) {
           // If parsing fails, pass through original
-          clientRes.write(line + '\n');
+          safeWrite(clientRes, lineStr + '\n');
         }
       }
     }
@@ -1755,8 +1898,8 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
 
   upstreamRes.on('end', () => {
     // Process any remaining buffer
-    if (isResponsesApi && sseBuffer.trim()) {
-      const trimmed = sseBuffer.trim();
+    if (isResponsesApi && sseBuffer.length > 0) {
+      const trimmed = sseBuffer.toString('utf-8').trim();
       if (trimmed.startsWith('data: ') && trimmed.slice(6) !== '[DONE]') {
         try {
           const chatChunk = JSON.parse(trimmed.slice(6));
@@ -1776,7 +1919,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
             streamState.textBuffer += chatChunk.choices[0].delta.content;
           }
         } catch (e) {
-          clientRes.write(trimmed + '\n');
+          safeWrite(clientRes, trimmed + '\n');
         }
       }
     }
@@ -1866,19 +2009,19 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
       emitCompleted(clientRes, reqId, streamState);
     }
 
-    clientRes.end();
+    safeEnd(clientRes);
     const stats = [];
     if (upstreamChunkCount > 0) stats.push(`chunks=${upstreamChunkCount}`);
     if (upstreamContentReceived) stats.push('content=true');
     if (streamState.sentCreated) stats.push('sentCreated=true');
     if (streamState.collectedOutput.length > 0) stats.push(`output=${streamState.collectedOutput.length}`);
     const statsStr = stats.length > 0 ? ` (${stats.join(', ')})` : '';
-    log('response', `stream done ${targetLabel(target, config)}${statsStr}`);
+    log('response', `stream done ${targetLabel(target, config)}${statsStr} [${getSourceIp(clientReq)}]`);
   });
 
   upstreamRes.on('error', (err) => {
     log('error', `Stream error: ${err.message}`);
-    try { clientRes.end(); } catch { /* already ended */ }
+    safeEnd(clientRes);
   });
 
   clientReq.on('close', () => {
@@ -1890,8 +2033,8 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
  * Send a Responses API SSE event with proper format
  */
 function sendResponsesEvent(clientRes, eventType, eventData) {
-  clientRes.write(`event: ${eventType}\n`);
-  clientRes.write(`data: ${JSON.stringify(eventData)}\n\n`);
+  safeWrite(clientRes, `event: ${eventType}\n`);
+  safeWrite(clientRes, `data: ${JSON.stringify(eventData)}\n\n`);
 }
 
 /**
@@ -1974,29 +2117,6 @@ function emitCompleted(clientRes, requestId, streamState) {
   }
 }
 
-/**
- * Build a response object for Responses API events
- */
-function buildResponseObject(requestId, streamState, status) {
-  const completedAt = Math.floor(Date.now() / 1000);
-  const output = streamState.collectedOutput || [];
-
-  return {
-    id: requestId,
-    object: 'response',
-    model: streamState.model || 'unknown',
-    status,
-    output,
-    usage: {
-      input_tokens: streamState.inputTokens || 0,
-      output_tokens: streamState.outputTokens || 0,
-      total_tokens: (streamState.inputTokens || 0) + (streamState.outputTokens || 0)
-    },
-    created_at: streamState.createdAt || completedAt,
-    completed_at: completedAt
-  };
-}
-
 /** Check if model is text-only and should not receive images/documents */
 function isTextOnlyModel(model) {
   const cfg = loadConfig();
@@ -2052,6 +2172,56 @@ function sanitizeTextOnlyRequest(parsed, config) {
   if (parsed.messages) parsed.messages = sanitizeValueForTextOnly(parsed.messages, state);
   if (parsed.system) parsed.system = sanitizeValueForTextOnly(parsed.system, state);
   if (state.changed) log('warn', 'Sanitized multimodal content for text-only model');
+}
+
+/**
+ * Deduplicate tool_call_id across messages.
+ * Some upstream proxies (e.g. CC Switch / LiteLLM) produce duplicate tool_call_ids
+ * when converting Responses API → Chat Completions over multi-turn tool calls.
+ * Strategy: assistant tool_calls are authoritative; tool messages that reference
+ * an already-seen tool_call_id have the field stripped.
+ */
+function deduplicateToolCallIds(parsed) {
+  if (!parsed.messages || !Array.isArray(parsed.messages)) return;
+
+  // Phase 1: collect all tool_call_ids from assistant messages' tool_calls
+  const seenToolCallIds = new Set();
+  for (const msg of parsed.messages) {
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      for (const tc of msg.tool_calls) {
+        if (tc.id) seenToolCallIds.add(tc.id);
+      }
+    }
+  }
+
+  // Phase 2: strip tool_call_id from tool messages if already seen
+  let fixed = false;
+  for (const msg of parsed.messages) {
+    if (msg.role === 'tool' && msg.tool_call_id && seenToolCallIds.has(msg.tool_call_id)) {
+      // If this exact tool_call_id was already used in a previous tool message, remove it
+      if (seenToolCallIds.has('tool:' + msg.tool_call_id)) {
+        log('warn', `Duplicate tool_call_id "${msg.tool_call_id}" in message, removing to avoid upstream 400`);
+        delete msg.tool_call_id;
+        fixed = true;
+      } else {
+        seenToolCallIds.add('tool:' + msg.tool_call_id);
+      }
+    }
+  }
+
+  if (fixed) {
+    // Log message index of any remaining duplicates for debugging
+    const seen = new Set();
+    for (let i = 0; i < parsed.messages.length; i++) {
+      const m = parsed.messages[i];
+      if (m.role === 'tool' && m.tool_call_id) {
+        if (seen.has(m.tool_call_id)) {
+          log('warn', `  Still duplicate tool_call_id at message[${i}]: "${m.tool_call_id}"`);
+        }
+        seen.add(m.tool_call_id);
+      }
+    }
+  }
 }
 
 /** Check if 400 error is due to unsupported image content */
@@ -2126,6 +2296,7 @@ function retryWithTarget(clientReq, clientRes, body, originalModel, newTarget, c
     return;
   }
   parsed.model = newTarget.model;
+  deduplicateToolCallIds(parsed);
   const newBody = Buffer.from(JSON.stringify(parsed), 'utf-8');
 
   proxyToUpstream(clientReq, clientRes, newBody, originalModel, newTarget, config, attempt + 1, isResponsesApi, modifiedUrl);
@@ -2143,6 +2314,7 @@ function watchConfig() {
     fs.watchFile(CONFIG_PATH, { interval: 2000 }, () => {
       clearTimeout(debounce);
       debounce = setTimeout(() => {
+        cachedConfig = null;  // invalidate cache, force reload
         const config = loadConfig();
         const targets = buildTargets(config);
         log('info', `Config reloaded — ${config.providers.length} provider(s), ${targets.length} target(s)`);
@@ -2261,6 +2433,13 @@ server.listen(config.port, config.bind, () => {
   log('ok', `Web UI: ${displayUrl}/`);
   log('ok', `${config.providers.length} provider(s), ${buildTargets(config).length} target(s)`);
   log('ok', `P0 reset interval: ${config['p0-reset-interval-seconds'] || 600}s`);
+  const restartMin = config['auto-restart-on-error-minutes'];
+  if (restartMin && restartMin > 0) {
+    log('ok', `Auto-restart watchdog: ${restartMin}min of persistent upstream errors`);
+    watchdogTimer = setInterval(watchdogTick, 60 * 1000);
+  } else {
+    log('info', `Auto-restart watchdog: disabled`);
+  }
   startP0ResetTimer(config);
 });
 
@@ -2268,6 +2447,7 @@ server.listen(config.port, config.bind, () => {
 process.on('SIGINT', () => {
   console.log(`\n${C.yellow}Shutting down...${C.reset}`);
   if (state.p0ResetTimer) clearInterval(state.p0ResetTimer);
+  if (watchdogTimer) clearInterval(watchdogTimer);
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000);
 });

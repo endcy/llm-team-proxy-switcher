@@ -528,6 +528,8 @@ API Key:   dummy（任意非空值）
 | `bind` | `0.0.0.0` | 监听地址（`0.0.0.0` = 内网可访问，`127.0.0.1` = 仅本机） |
 | `maxRetries` | `20` | 每次请求最大轮询次数 |
 | `requestTimeoutMs` | `300000` | 上游请求超时（毫秒） |
+| `auto-restart-on-error-minutes` | `5` | 上游连接错误持续多少分钟自动重启 proxy 进程（0 = 关闭）。任意一次成功响应即重置错误计数 |
+| `admin-password` | `112233` | Web UI 保存配置的管理员密码。**请务必修改默认值**；`GET /api/config` 不返回此字段，`PUT /api/config` 时需校验。修改密码请直接编辑 `config.json` |
 
 ### 双格式路由说明
 
@@ -691,6 +693,51 @@ curl http://127.0.0.1:9982/
 
 
 ## Changelog
+
+### 2026-07-24 · 代码审查与安全加固（第二轮）
+
+- **🔐 配置安全加固（Web UI 密码 + Key 脱敏）**：
+  - `GET /api/config` 现返回**掩码后**的 api-key（如 `sk-sp-***e074`），不再泄露明文；同时剥离 `admin-password`
+  - `PUT /api/config` 新增**管理员密码校验**：密码存于 `config.json` 的 `admin-password`（默认 `112233`），密码错误返回 403
+  - 前端保存时弹窗输入密码；掩码 key 回填改为**按掩码值匹配**（不再按 base-url），修复了“多个 provider 共用同一 base-url 时保存会把 key 串改”的隐藏 bug
+  - `config.html` 移除客户端脱敏逻辑，统一由服务端脱敏
+- **🐛 修复 Codex 连接错误重试丢参**：
+  - 连接错误（socket hang up / 超时）重试时 `retryWithTarget` 漏传 `isResponsesApi` / `modifiedUrl`，导致 Codex（Responses API）在连接级失败时无法正确 failover。已补齐
+- **🐛 条件剥离 `anthropic-version`**：
+  - 之前对所有请求删除 `anthropic-version`，会让 `/v1/messages` 指向严格 Anthropic 端点时报 400。现仅对非 Anthropic 目标（OpenAI 格式）剥离
+- **🐛 SSE 中文/emoji 乱码修复**：
+  - 流式缓冲区从字符串改为 **Buffer**，按字节 `\n` 切行后解码，避免多字节字符在 TCP chunk 边界被截断产生 U+FFFD
+- **🐛 客户端断连不再 crash 进程**：
+  - 流式写入统一走 `safeWrite`/`safeEnd`，客户端中途断开时不再抛 `ERR_STREAM_WRITE_AFTER_END` 崩溃（单进程，崩溃 = 全队断服）
+- **🐛 Codex 多轮 `output_text` 修复**：
+  - `extractResponsesMessageContent` 现同时接受 `output_text`，避免多轮对话中 assistant 历史文本被丢弃
+- **🔧 看门狗重启时序优化**：
+  - 重启前等待 `server.close` 优雅关闭（10s 兜底），避免新进程抢占未释放的端口；日志打印新进程 PID
+- **⚡ `loadConfig` 内存缓存**：
+  - 配置仅在文件变更时读盘解析，请求热路径不再每次同步 `readFileSync` + `JSON.parse`
+- **🧹 清理死代码**：删除未被调用的 `chatStreamChunkToResponses` / `buildResponseObject`
+
+### 2026-07-24
+
+- **新增自恢复看门狗**：
+  - 上游连接错误（socket hang up / 超时）连续持续 ≥ `auto-restart-on-error-minutes`（默认 5 分钟）时，自动重启 proxy 进程
+  - spawn 一个 detached 新进程后优雅退出当前进程
+  - 任意一次成功响应即重置错误计数，避免无限重启；空闲期（2 分钟无新错误）不触发
+  - 新增 `restart.bat`（Windows 重启脚本，匹配已有的 `restart.sh`）
+- **修复 Codex 工具调用流式转换**：
+  - Responses API 流式响应中 `delta.tool_calls` 之前被完全忽略，导致 Codex 收不到 function_call 事件、工具调用无下文
+  - 新增完整转换：`output_item.added` → `function_call_arguments.delta` → `function_call_arguments.done` → `output_item.done`
+  - 流式结束始终发出 `response.completed`（修复上游不发 `finish_reason` 时 Codex 卡住的问题）
+- **修复 vLLM / OpenAI 兼容性**：
+  - 转发请求前剥离 `accept-encoding`、`content-encoding`、`transfer-encoding`
+  - 解决 `transfer-encoding: chunked` 与 `content-length` 同时存在导致 vLLM 直接断连（socket hang up）的协议冲突
+  - 避免 gzip 压缩的 SSE 数据被当文本解析导致乱码
+- **修复 CC Switch 重复 `tool_call_id` 报错**：
+  - 新增 `deduplicateToolCallIds`，转发前去重多轮 tool call 场景下重复的 `tool_call_id`，解决上游返回 `400 Duplicate value for 'tool_call_id'`
+- **日志增强**：
+  - `[request]` / `[response]` 日志末尾追加掩码来源 IP（如 `*.*.21.190`，仅显示后两段）
+  - 上游 4xx/5xx 错误时记录响应体前 500 字符，便于排查根因
+  - 超时 / 连接错误日志附带目标 URL，多 provider 场景快速定位
 
 ### 2026-07-08
 

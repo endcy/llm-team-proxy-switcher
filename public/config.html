@@ -177,62 +177,15 @@ textarea#editor::selection{background:rgba(59,130,246,.3)}
 const editor = document.getElementById('editor');
 const validation = document.getElementById('validation');
 
-// Full config kept in memory (never shown in editor)
-let savedConfig = null;
-
-/** Mask an API key: show first 6 and last 4 chars, mask middle */
-function maskKey(key) {
-  if (!key || typeof key !== 'string' || key.length <= 10) return '***';
-  return key.slice(0, 6) + '***' + key.slice(-4);
-}
-
-/** Recursively walk object, mask "api-key" fields */
-function maskApiKeys(obj) {
-  if (Array.isArray(obj)) return obj.map(maskApiKeys);
-  if (obj && typeof obj === 'object') {
-    const out = {};
-    for (const k of Object.keys(obj)) {
-      out[k] = k === 'api-key' ? maskKey(obj[k]) : maskApiKeys(obj[k]);
-    }
-    return out;
-  }
-  return obj;
-}
-
-/** Restore masked keys from savedConfig when parsing textarea JSON.
- *  Matches providers by base-url (not array index) so reordering is safe. */
-function restoreApiKeys(textareaObj, fullObj) {
-  if (!fullObj || !textareaObj) return textareaObj;
-  if (Array.isArray(textareaObj) && Array.isArray(fullObj)) {
-    return textareaObj.map(item => {
-      if (item && typeof item === 'object' && item['base-url']) {
-        const match = fullObj.find(
-          fi => fi && typeof fi === 'object' && fi['base-url'] === item['base-url']
-        );
-        return restoreApiKeys(item, match || {});
-      }
-      return item;
-    });
-  }
-  if (textareaObj && typeof textareaObj === 'object') {
-    const out = {};
-    for (const k of Object.keys(textareaObj)) {
-      if (k === 'api-key' && typeof textareaObj[k] === 'string' && textareaObj[k].includes('***')) {
-        out[k] = fullObj[k] || textareaObj[k];
-      } else {
-        out[k] = restoreApiKeys(textareaObj[k], fullObj[k]);
-      }
-    }
-    return out;
-  }
-  return textareaObj;
-}
+// api-keys come already masked from the server (see GET /api/config).
+// Saving requires an admin password (prompted below); masked keys are
+// restored to their real values server-side on PUT.
 
 async function loadConfig() {
   try {
     const res = await fetch('/api/config');
-    savedConfig = await res.json();
-    editor.value = JSON.stringify(maskApiKeys(savedConfig), null, 2);
+    const data = await res.json();
+    editor.value = JSON.stringify(data, null, 2);
     validate();
   } catch (err) {
     showToast('Failed to load config: ' + err.message, 'error');
@@ -240,17 +193,22 @@ async function loadConfig() {
 }
 
 async function saveConfig() {
+  // Require admin password before saving
+  const password = prompt('请输入管理员密码以保存配置:');
+  if (!password) return;  // user canceled or left empty
+
   const btn = document.getElementById('saveBtn');
   btn.disabled = true;
   btn.textContent = 'Saving...';
 
   try {
     const parsed = JSON.parse(editor.value);
-    const fullPayload = restoreApiKeys(parsed, savedConfig);
+    parsed['admin-password'] = password;  // include for server verification
+
     const res = await fetch('/api/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fullPayload, null, 2),
+      body: JSON.stringify(parsed, null, 2),
     });
 
     if (!res.ok) {
@@ -258,10 +216,8 @@ async function saveConfig() {
       throw new Error(err.error || 'Save failed');
     }
 
-    savedConfig = fullPayload;
-    editor.value = JSON.stringify(maskApiKeys(savedConfig), null, 2);
     showToast('Config saved successfully', 'success');
-    validate();
+    await loadConfig();  // reload (keys re-masked server-side)
   } catch (err) {
     if (err instanceof SyntaxError) {
       showToast('Invalid JSON: ' + err.message, 'error');

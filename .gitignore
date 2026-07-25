@@ -58,3 +58,5 @@ dist/
 build/
 *.tgz
 *.zip
+
+.github

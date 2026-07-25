@@ -348,6 +348,8 @@ Full config options:
 | `bind` | `0.0.0.0` | Listen address (all interfaces) |
 | `maxRetries` | `20` | Max rotation attempts per request |
 | `requestTimeoutMs` | `300000` | Upstream timeout (ms) |
+| `auto-restart-on-error-minutes` | `5` | Auto-restart the proxy process after this many minutes of persistent upstream connection errors (0 = disabled). Any successful response resets the error counter |
+| `admin-password` | `112233` | Admin password for saving config via Web UI. **Change the default**; never returned by `GET /api/config`, required on `PUT /api/config`. To change it, edit `config.json` directly |
 
 ### Dual-Format Routing
 
@@ -524,6 +526,51 @@ Changes to `config.json` take effect immediately — no restart needed.
 
 
 ## Changelog
+
+### 2026-07-24 · Code Review & Security Hardening (Round 2)
+
+- **🔐 Config security (Web UI password + key masking)**:
+  - `GET /api/config` now returns **masked** api-keys (e.g. `sk-sp-***e074`) — no more plaintext leakage; `admin-password` is stripped
+  - `PUT /api/config` now requires an **admin password** (stored in `config.json` as `admin-password`, default `112233`) — wrong password returns 403
+  - Frontend prompts for the password on save; masked keys are restored **by masked value** (not by base-url), fixing a hidden bug where providers sharing the same base-url had their keys cross-overwritten on save
+  - `config.html` removed client-side masking; masking is now done server-side
+- **🐛 Fixed Codex connection-error retry losing args**:
+  - On connection errors (socket hang up / timeout) the `retryWithTarget` call was missing `isResponsesApi` / `modifiedUrl`, so Codex (Responses API) couldn't fail over correctly on connection-level failures. Fixed
+- **🐛 Conditional `anthropic-version` stripping**:
+  - Previously deleted for all requests, causing 400 when `/v1/messages` targets a strict Anthropic endpoint. Now stripped only for non-Anthropic (OpenAI-format) destinations
+- **🐛 SSE Chinese/emoji corruption fix**:
+  - Stream buffer switched from string to **Buffer**, splitting on byte `\n` then decoding — prevents multibyte chars from being truncated at TCP chunk boundaries (U+FFFD)
+- **🐛 Client disconnect no longer crashes the process**:
+  - Streaming writes now go through `safeWrite`/`safeEnd`, so a client disconnecting mid-stream no longer throws `ERR_STREAM_WRITE_AFTER_END` and crashes the single-process proxy
+- **🐛 Codex multi-turn `output_text` fix**:
+  - `extractResponsesMessageContent` now also accepts `output_text`, preventing assistant history text from being dropped in multi-turn Codex conversations
+- **🔧 Watchdog restart timing**:
+  - Waits for graceful `server.close` (10s fallback) before respawning, avoiding the new process racing for an unreleased port; logs the new PID
+- **⚡ `loadConfig` in-memory cache**:
+  - Config is read from disk and parsed only on file change; the per-request hot path no longer does synchronous `readFileSync` + `JSON.parse` every time
+- **🧹 Dead code removed**: deleted unused `chatStreamChunkToResponses` / `buildResponseObject`
+
+### 2026-07-24
+
+- **Added self-recovery watchdog**:
+  - Auto-restarts the proxy process when upstream connection errors (socket hang up / timeout) persist for ≥ `auto-restart-on-error-minutes` (default 5 min)
+  - Spawns a detached new process, then gracefully exits the current one
+  - Any successful response resets the error streak, preventing infinite restart loops; idle periods (2 min with no new errors) won't trigger it
+  - Added `restart.bat` (Windows restart script, matching the existing `restart.sh`)
+- **Fixed Codex tool-call streaming conversion**:
+  - `delta.tool_calls` in Responses API streaming responses was previously ignored entirely, so Codex never received `function_call` events and tool calls silently dead-ended
+  - Added full conversion: `output_item.added` → `function_call_arguments.delta` → `function_call_arguments.done` → `output_item.done`
+  - `response.completed` is now always emitted at stream end (fixes Codex hanging when upstream omits `finish_reason`)
+- **Fixed vLLM / OpenAI compatibility**:
+  - Strip `accept-encoding`, `content-encoding`, `transfer-encoding` before forwarding requests
+  - Resolves the protocol violation of `transfer-encoding: chunked` coexisting with `content-length`, which made vLLM drop the connection (socket hang up)
+  - Prevents gzip-compressed SSE data from being parsed as text and corrupting the stream
+- **Fixed CC Switch duplicate `tool_call_id` error**:
+  - Added `deduplicateToolCallIds` — deduplicates `tool_call_id` across messages before forwarding, fixing upstream `400 Duplicate value for 'tool_call_id'` in multi-turn tool-call scenarios
+- **Logging enhancements**:
+  - `[request]` / `[response]` log lines now append a masked source IP (e.g. `*.*.21.190`, last two octets only)
+  - Upstream 4xx/5xx errors now log the first 500 chars of the response body for root-cause diagnosis
+  - Timeout / connection-error logs now include the target URL for quick triage across multiple providers
 
 ### 2026-07-08
 
