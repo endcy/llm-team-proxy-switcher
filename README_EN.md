@@ -119,8 +119,8 @@ Flattened target list (tried in order):
 1. Initial queue follows config order: P0/m0 → P0/m1 → P1/m0 → P1/m1 → ...
 2. Each request picks the first non-cooled target from the queue
 3. On error (429/524/529) → target enters cooldown → **moved to queue tail**
-4. Every `p0-reset-interval-seconds` (default 600s), all P0 targets are **reset to queue front**
-5. Cooled targets remain eligible after cooldown; P0 stays highest priority via periodic reset
+4. Every `queue-reset-interval-seconds` (default 600s), **all** targets are **reset to config order** — prevents failed models from being stuck at the tail while a weak fallback keeps getting used
+5. Cooled targets remain eligible after cooldown; periodic full reset returns every model (including P0) to its configured priority
 
 ### Request Lifecycle
 
@@ -342,7 +342,7 @@ Full config options:
 | `[].models` | — | Available models (priority order) |
 | `[].openai-models` | _(optional)_ | OpenAI-format model list. If set, used for OpenAI requests; if missing, `models` is used for both formats; empty list `[]` means no OpenAI support for this provider |
 | `limiter-recovery-seconds` | `300` | Cooldown recovery time (seconds) |
-| `p0-reset-interval-seconds` | `600` | Interval to reset P0 targets to queue front (seconds) |
+| `queue-reset-interval-seconds` | `600` | Interval to reset **all** targets back to config order (seconds) — prevents failed models from being stuck at the tail while a weak fallback keeps getting used. The old `p0-reset-interval-seconds` is kept as a backward-compat alias |
 | `textOnlyModels` | `["deepseek-v4-pro","deepseek-v4-flash","deepseek-v3.2"]` | Text-only models. Proxy auto-strips multimodal content (images, documents, base64) before forwarding to these models |
 | `port` | `9982` | Proxy listen port |
 | `bind` | `0.0.0.0` | Listen address (all interfaces) |
@@ -526,6 +526,13 @@ Changes to `config.json` take effect immediately — no restart needed.
 
 
 ## Changelog
+
+### 2026-07-25
+
+- **🐛 Fixed failed models being permanently stuck behind a weak fallback**:
+  - The periodic reset previously only moved **P0** back to queue front; P1+ targets, once demoted by `moveTargetToEnd` after a failure, stayed at the tail **forever** — so a highly-available but weaker fallback model (usually configured last) kept getting used
+  - The reset now restores **all** targets to config order (`resetQueueToFront`); every model periodically returns to its priority, with cooldowns still applied on top
+  - Config key `p0-reset-interval-seconds` upgraded to **`queue-reset-interval-seconds`** (default 600s, old name still works as alias). Set shorter to retry strong models sooner, longer to give rate-limited models more breathing room
 
 ### 2026-07-24 · Code Review & Security Hardening (Round 2)
 

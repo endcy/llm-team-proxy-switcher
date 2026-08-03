@@ -80,7 +80,12 @@ const DEFAULTS = {
   maxRetries: 20,
   requestTimeoutMs: 300000,
   'limiter-recovery-seconds': 300,
-  'p0-reset-interval-seconds': 600,
+  'p0-reset-interval-seconds': 600,  // backward-compat alias of queue-reset-interval-seconds
+  // How often ALL queues are restored to config order (home priority), so
+  // targets demoted after failures get retried instead of being stuck behind
+  // a weak fallback. Set longer to keep post-failure rotation longer; shorter
+  // to retry strong models sooner.
+  'queue-reset-interval-seconds': 600,
   logDebug: false,
   textOnlyModels: ['deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-v3.2'],
   // Auto-restart watchdog: if upstream connection errors persist this many
@@ -189,7 +194,7 @@ const state = {
   /** Map<targetKey, 401 error count> — track consecutive 401 errors per target */
   auth401Counts: new Map(),
   /** Timer for periodic P0 reset */
-  p0ResetTimer: null,
+  queueResetTimer: null,
   /** Last config providers hash — for detecting config changes */
   lastConfigHash: '',
 };
@@ -260,7 +265,7 @@ function triggerAutoRestart(restartMinutes, elapsedMs) {
   log('error', `⚠ Upstream connection errors persisted ${elapsedMin}min (threshold ${restartMinutes}min) — auto-restarting proxy`);
 
   try {
-    if (state.p0ResetTimer) clearInterval(state.p0ResetTimer);
+    if (state.queueResetTimer) clearInterval(state.queueResetTimer);
     if (watchdogTimer) clearInterval(watchdogTimer);
   } catch { /* ignore */ }
 
@@ -337,28 +342,32 @@ function moveTargetToEnd(targetKey) {
   }
 }
 
-/** Move all P0 targets to the front of all queues */
-function resetP0ToFront(config) {
+/**
+ * Reset ALL queues back to config order (home priority).
+ * Periodically called so targets demoted by moveTargetToEnd (after failures)
+ * get restored to their original priority — prevents the proxy from getting
+ * permanently stuck on a weak fallback model. Cooldowns still apply on top:
+ * a restored-but-still-cooled target remains skipped until its cooldown expires.
+ */
+function resetQueueToFront(config) {
   for (const fmt of ['anthropic', 'openai', 'responses']) {
     const targets = buildTargets(config, fmt === 'responses' ? 'openai' : fmt);
-    const p0Keys = targets.filter(t => t.providerIndex === 0).map(t => t.key);
-    const q = state.targetQueues[fmt];
-    for (const key of p0Keys) {
-      const idx = q.indexOf(key);
-      if (idx >= 0) q.splice(idx, 1);
-    }
-    q.unshift(...p0Keys);
+    state.targetQueues[fmt] = targets.map(t => t.key);
   }
-  log('recovery', 'P0 targets reset to front of queue');
+  log('recovery', 'All queues reset to config order (home priority restored)');
 }
 
-/** Start periodic P0 reset timer (every `p0-reset-interval-seconds` or default 600s) */
-function startP0ResetTimer(config) {
-  if (state.p0ResetTimer) clearInterval(state.p0ResetTimer);
-  const intervalSec = config['p0-reset-interval-seconds'] || 600;
-  state.p0ResetTimer = setInterval(() => {
+/**
+ * Start periodic full-queue reset timer.
+ * Interval: `queue-reset-interval-seconds` (default 600s).
+ * `p0-reset-interval-seconds` kept as a backward-compat alias.
+ */
+function startQueueResetTimer(config) {
+  if (state.queueResetTimer) clearInterval(state.queueResetTimer);
+  const intervalSec = config['queue-reset-interval-seconds'] || config['p0-reset-interval-seconds'] || 600;
+  state.queueResetTimer = setInterval(() => {
     const cfg = loadConfig();
-    resetP0ToFront(cfg);
+    resetQueueToFront(cfg);
   }, intervalSec * 1000);
 }
 
@@ -2437,7 +2446,7 @@ server.listen(config.port, config.bind, () => {
   }
   log('ok', `Web UI: ${displayUrl}/`);
   log('ok', `${config.providers.length} provider(s), ${buildTargets(config).length} target(s)`);
-  log('ok', `P0 reset interval: ${config['p0-reset-interval-seconds'] || 600}s`);
+  log('ok', `Queue reset interval: ${config['queue-reset-interval-seconds'] || config['p0-reset-interval-seconds'] || 600}s`);
   const restartMin = config['auto-restart-on-error-minutes'];
   if (restartMin && restartMin > 0) {
     log('ok', `Auto-restart watchdog: ${restartMin}min of persistent upstream errors`);
@@ -2445,13 +2454,13 @@ server.listen(config.port, config.bind, () => {
   } else {
     log('info', `Auto-restart watchdog: disabled`);
   }
-  startP0ResetTimer(config);
+  startQueueResetTimer(config);
 });
 
 // Graceful shutdown
 process.on('SIGINT', () => {
   console.log(`\n${C.yellow}Shutting down...${C.reset}`);
-  if (state.p0ResetTimer) clearInterval(state.p0ResetTimer);
+  if (state.queueResetTimer) clearInterval(state.queueResetTimer);
   if (watchdogTimer) clearInterval(watchdogTimer);
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000);

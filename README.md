@@ -184,8 +184,8 @@ Claude Code 不需要知道有多少个 key、多少个模型、当前用的哪�
 1. 初始队列按配置顺序排列：P0/m0 → P0/m1 → P1/m0 → P1/m1 → ...
 2. 每次请求取队头第一个未冷却的目标
 3. 目标报错（429/524/529）→ 进入冷却 → **移到队列末尾**
-4. 每隔 `p0-reset-interval-seconds`（默认 600s），P0 所有目标**重置到队列最前面**
-5. 冷却到期后目标仍可被轮询到，P0 因定期回归队头而保持最高优先级
+4. 每隔 `queue-reset-interval-seconds`（默认 600s），**全部**目标重置回配置顺序，避免失败过的模型长期垫底、被兜底模型持续占用
+5. 冷却到期后目标仍可被轮询到；定期全量重置让所有模型（含 P0）回到各自配置优先级
 
 **冷却追踪粒度：** 每个 (Provider, Model) 组合独立追踪。P0 的 key 被限流不影响 P1 的 key。
 
@@ -521,7 +521,7 @@ API Key:   dummy（任意非空值）
 | `[].models` | — | 该 Provider 可用模型列表（按优先级排列） |
 | `[].openai-models` | _(可选)_ | OpenAI 格式专用模型列表。配了就用此列表，没配则 `models` 兼容两种格式，空列表 `[]` 表示该 provider 不支持 OpenAI 格式 |
 | `limiter-recovery-seconds` | `300` | 限流冷却恢复时间（秒） |
-| `p0-reset-interval-seconds` | `600` | P0 目标重置到队列头部的间隔（秒） |
+| `queue-reset-interval-seconds` | `600` | **全部** target 重置回配置顺序的间隔（秒），避免失败模型长期垫底、被兜底模型持续占用。旧名 `p0-reset-interval-seconds` 仍兼容 |
 | `logDebug` | `false` | 是否打印调试日志（如 image_url 位置信息） |
 | `textOnlyModels` | `["deepseek-v4-pro","deepseek-v4-flash","deepseek-v3.2"]` | 纯文本模型列表。代理在转发请求给这些模型前，会**自动剥离**图片（`image`/`image_url`）、文档（`document`）、base64 等多模态内容，避免模型报错 |
 | `port` | `9982` | 代理监听端口 |
@@ -693,6 +693,13 @@ curl http://127.0.0.1:9982/
 
 
 ## Changelog
+
+### 2026-07-25
+
+- **🐛 修复失败模型被兜底模型长期占用的问题**：
+  - 之前定时 reset 只把 **P0** 重置回队首；P1+ 一旦失败被 `moveTargetToEnd` 降级后就**永远**留在队尾，导致可用性高但能力弱的兜底模型（通常配置在最后）被一直使用
+  - reset 现在恢复**全部** target 到配置顺序（`resetQueueToFront`），所有模型定期回到各自优先级，冷却仍叠加在之上
+  - 配置项 `p0-reset-interval-seconds` 升级为 **`queue-reset-interval-seconds`**（默认 600s，旧名仍兼容）。想更快重试强模型就调短，想给限流模型更多缓冲就调长
 
 ### 2026-07-24 · 代码审查与安全加固（第二轮）
 
