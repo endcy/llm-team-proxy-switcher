@@ -1305,6 +1305,13 @@ function handleProxyRequest(clientReq, clientRes, body, attempt) {
     if (convertedBody) convertedBody = bodyToSanitize;
   }
 
+  // Strip Anthropic-only fields when routing an Anthropic-format request to an
+  // OpenAI-only model (declared via explicit openai-models, e.g. deepseek behind
+  // LiteLLM/vLLM). LiteLLM's Anthropic→OpenAI translation rejects these.
+  if (format === 'anthropic' && isOpenAIOnlyTarget(config, target)) {
+    stripAnthropicOnlyFields(convertedBody || parsed);
+  }
+
   // Deduplicate tool_call_id across messages (fixes CC Switch / LiteLLM conversion bugs)
   deduplicateToolCallIds(convertedBody || parsed);
 
@@ -2136,6 +2143,41 @@ function isTextOnlyModel(model) {
   const cfg = loadConfig();
   const textOnly = cfg.textOnlyModels || [];
   return textOnly.includes(model);
+}
+
+/**
+ * Whether a target is an OpenAI-only model — i.e. the provider explicitly
+ * declares it under `openai-models` (vs. `models` which serves both formats).
+ * OpenAI-only models have no native Anthropic endpoint; the upstream is a
+ * LiteLLM / vLLM gateway that needs the Anthropic body cleaned of
+ * Anthropic-specific fields before it can translate the request.
+ */
+function isOpenAIOnlyTarget(config, target) {
+  if (!target) return false;
+  const p = config.providers[target.providerIndex];
+  return !!(p && 'openai-models' in p && Array.isArray(p['openai-models']) &&
+            p['openai-models'].includes(target.model));
+}
+
+/**
+ * Strip Anthropic-only fields from a request body. LiteLLM's Anthropic→OpenAI
+ * translation (used when routing /v1/messages to an OpenAI-only model) rejects
+ * these fields as "unexpected keyword arguments" (e.g. `stop_sequences`).
+ * They have no meaningful OpenAI equivalent for these fallback models, so
+ * dropping them is safe and unblocks the request.
+ */
+function stripAnthropicOnlyFields(parsed) {
+  const fields = ['stop_sequences', 'top_k', 'thinking', 'thinking_budget'];
+  let removed = false;
+  for (const f of fields) {
+    if (f in parsed) {
+      delete parsed[f];
+      removed = true;
+    }
+  }
+  if (removed) {
+    log('warn', 'Stripped Anthropic-only fields for OpenAI-format model (stop_sequences/top_k/thinking)');
+  }
 }
 
 /** Recursively sanitize unsupported multimodal blocks for text-only models */
