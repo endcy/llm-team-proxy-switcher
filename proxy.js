@@ -3003,16 +3003,15 @@ if (config.providers.length === 0) {
 // Start watching config for changes
 watchConfig();
 
-// Initialize the statistics database (SQLite). If better-sqlite3 fails to load
-// (e.g. missing native build), the proxy continues without statistics rather
-// than refusing to start — request proxying must never depend on metrics.
-try {
-  const DB_PATH = path.join(PROXY_DIR, 'data', 'stats.db');
-  db.init(DB_PATH);
+// Initialize the statistics database (SQLite via sql.js — pure JS/WASM, no native
+// build required). If sql.js fails to load, the proxy continues without statistics
+// rather than refusing to start — request proxying must never depend on metrics.
+const DB_PATH = path.join(PROXY_DIR, 'data', 'stats.db');
+db.init(DB_PATH).then(() => {
   log('ok', `Statistics database ready: ${path.join('data', 'stats.db')}`);
-} catch (err) {
-  log('warn', `Statistics unavailable (better-sqlite3 not built?): ${err.message}`);
-}
+}).catch((err) => {
+  log('warn', `Statistics unavailable: ${err.message}`);
+});
 
 // Handle fatal server startup errors (e.g. port already in use) gracefully,
 // with a clear actionable message instead of an unhandled 'error' event crash.

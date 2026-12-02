@@ -1,6 +1,7 @@
 /**
  * SQLite Statistics Module for LLM Team Proxy Switcher
  * Tracks request metrics with batched writes for performance.
+ * Uses sql.js (pure JS/WASM) instead of better-sqlite3 — no native build required.
  *
  * @module db
  * @author endcy
@@ -8,12 +9,14 @@
 
 'use strict';
 
-const Database = require('better-sqlite3');
+const initSqlJs = require('sql.js');
 const path = require('path');
 const fs = require('fs');
 
 // ─── Module State ─────────────────────────────────────────────────
-let db = null;
+let SQL = null;   // sql.js factory (loaded once via initSqlJs)
+let db = null;    // SQL.Database instance
+let dbPath = null;
 let requestQueue = [];
 let flushTimer = null;
 let isInitialized = false;
@@ -21,16 +24,88 @@ let isInitialized = false;
 const FLUSH_INTERVAL_MS = 5000; // Flush every 5 seconds
 const FLUSH_THRESHOLD = 100;    // Flush when queue reaches 100 items
 
-// ─── Prepared Statements ──────────────────────────────────────────
-let stmtUpsertDaily = null;
-let stmtUpsertIp = null;
-let stmtUpsertKey = null;
-let stmtUpsertModel = null;
-let stmtSelectDaily = null;
-let stmtSelectIp = null;
-let stmtSelectKey = null;
-let stmtSelectModel = null;
-let stmtSelectSummary = null;
+// ─── SQL Statements (positional ? params) ─────────────────────────
+const SQL_UPSERT_DAILY = `
+  INSERT INTO daily_stats (date, total_requests, success_count, error_count, total_latency_ms)
+  VALUES (?, 1, ?, ?, ?)
+  ON CONFLICT(date) DO UPDATE SET
+    total_requests = total_requests + 1,
+    success_count = success_count + ?,
+    error_count = error_count + ?,
+    total_latency_ms = total_latency_ms + ?`;
+
+const SQL_UPSERT_IP = `
+  INSERT INTO ip_daily_stats (date, ip, requests, errors, total_latency_ms)
+  VALUES (?, ?, 1, ?, ?)
+  ON CONFLICT(date, ip) DO UPDATE SET
+    requests = requests + 1,
+    errors = errors + ?,
+    total_latency_ms = total_latency_ms + ?`;
+
+const SQL_UPSERT_KEY = `
+  INSERT INTO key_daily_stats (date, key_masked, requests, errors)
+  VALUES (?, ?, 1, ?)
+  ON CONFLICT(date, key_masked) DO UPDATE SET
+    requests = requests + 1,
+    errors = errors + ?`;
+
+const SQL_UPSERT_MODEL = `
+  INSERT INTO model_daily_stats (date, model, requests, errors)
+  VALUES (?, ?, 1, ?)
+  ON CONFLICT(date, model) DO UPDATE SET
+    requests = requests + 1,
+    errors = errors + ?`;
+
+const SQL_SELECT_DAILY = `
+  SELECT
+    date,
+    total_requests AS total,
+    success_count AS success,
+    error_count AS error,
+    CASE WHEN total_requests > 0 THEN total_latency_ms / total_requests ELSE 0 END AS avgLatency
+  FROM daily_stats
+  WHERE date BETWEEN ? AND ?
+  ORDER BY date`;
+
+const SQL_SELECT_IP = `
+  SELECT
+    ip,
+    SUM(requests) AS requests,
+    SUM(errors) AS errors,
+    CASE WHEN SUM(requests) > 0 THEN SUM(total_latency_ms) / SUM(requests) ELSE 0 END AS avgLatency
+  FROM ip_daily_stats
+  WHERE date BETWEEN ? AND ?
+  GROUP BY ip
+  ORDER BY requests DESC`;
+
+const SQL_SELECT_KEY = `
+  SELECT
+    key_masked AS key,
+    SUM(requests) AS requests,
+    SUM(errors) AS errors
+  FROM key_daily_stats
+  WHERE date BETWEEN ? AND ?
+  GROUP BY key_masked
+  ORDER BY requests DESC`;
+
+const SQL_SELECT_MODEL = `
+  SELECT
+    model,
+    SUM(requests) AS requests,
+    SUM(errors) AS errors
+  FROM model_daily_stats
+  WHERE date BETWEEN ? AND ?
+  GROUP BY model
+  ORDER BY requests DESC`;
+
+const SQL_SELECT_SUMMARY = `
+  SELECT
+    SUM(total_requests) AS total,
+    SUM(success_count) AS success,
+    SUM(error_count) AS error,
+    CASE WHEN SUM(total_requests) > 0 THEN SUM(total_latency_ms) / SUM(total_requests) ELSE 0 END AS avgLatency
+  FROM daily_stats
+  WHERE date BETWEEN ? AND ?`;
 
 // ─── Helper Functions ─────────────────────────────────────────────
 
@@ -80,17 +155,52 @@ function getDefaultDateRange(startDate, endDate) {
   return { start, end };
 }
 
+/**
+ * Convert sql.js exec result (array of {columns, values}) into
+ * an array of row objects. Returns [] when there are no rows.
+ * @param {Array|null} result
+ * @returns {Array<Object>}
+ */
+function rowsFromExec(result) {
+  if (!result || result.length === 0) return [];
+  const { columns, values } = result[0];
+  return values.map(row => {
+    const obj = {};
+    for (let i = 0; i < columns.length; i++) obj[columns[i]] = row[i];
+    return obj;
+  });
+}
+
+/**
+ * Persist the in-memory database to disk.
+ * Called after each flush to make writes durable.
+ */
+function saveToDisk() {
+  if (!db || !dbPath) return;
+  try {
+    const data = db.export();
+    fs.writeFileSync(dbPath, Buffer.from(data));
+  } catch (err) {
+    console.error('[db] Failed to save database to disk:', err.message);
+  }
+}
+
 // ─── Database Initialization ──────────────────────────────────────
 
 /**
- * Initialize the database and create tables
- * @param {string} dbPath - Path to SQLite database file
+ * Initialize the database and create tables.
+ * Async because sql.js must load its WASM binary before use.
+ * Once resolved, all subsequent operations are synchronous.
+ * @param {string} pathArg - Path to SQLite database file
+ * @returns {Promise<void>}
  */
-function init(dbPath) {
+async function init(pathArg) {
   if (isInitialized) {
     console.log('[db] Already initialized');
     return;
   }
+
+  dbPath = pathArg;
 
   try {
     // Ensure data directory exists
@@ -100,21 +210,28 @@ function init(dbPath) {
       console.log(`[db] Created data directory: ${dbDir}`);
     }
 
-    // Open database
-    db = new Database(dbPath);
-    db.pragma('journal_mode = WAL'); // Better concurrent read performance
-    db.pragma('synchronous = NORMAL'); // Balance between safety and performance
+    // Load WASM engine once
+    SQL = await initSqlJs();
 
-    // Create tables
-    db.exec(`
+    // Restore existing database file, or create a fresh one
+    if (fs.existsSync(dbPath)) {
+      const fileBuffer = fs.readFileSync(dbPath);
+      db = new SQL.Database(fileBuffer);
+    } else {
+      db = new SQL.Database();
+    }
+
+    // Create tables (idempotent)
+    db.run(`
       CREATE TABLE IF NOT EXISTS daily_stats (
         date TEXT PRIMARY KEY,
         total_requests INTEGER DEFAULT 0,
         success_count INTEGER DEFAULT 0,
         error_count INTEGER DEFAULT 0,
         total_latency_ms REAL DEFAULT 0
-      );
+      )`);
 
+    db.run(`
       CREATE TABLE IF NOT EXISTS ip_daily_stats (
         date TEXT NOT NULL,
         ip TEXT NOT NULL,
@@ -122,126 +239,34 @@ function init(dbPath) {
         errors INTEGER DEFAULT 0,
         total_latency_ms REAL DEFAULT 0,
         PRIMARY KEY (date, ip)
-      );
+      )`);
 
+    db.run(`
       CREATE TABLE IF NOT EXISTS key_daily_stats (
         date TEXT NOT NULL,
         key_masked TEXT NOT NULL,
         requests INTEGER DEFAULT 0,
         errors INTEGER DEFAULT 0,
         PRIMARY KEY (date, key_masked)
-      );
+      )`);
 
+    db.run(`
       CREATE TABLE IF NOT EXISTS model_daily_stats (
         date TEXT NOT NULL,
         model TEXT NOT NULL,
         requests INTEGER DEFAULT 0,
         errors INTEGER DEFAULT 0,
         PRIMARY KEY (date, model)
-      );
+      )`);
 
-      -- Covering composite indexes for range aggregation queries
-      -- idx_daily_date removed: date is PRIMARY KEY, SQLite auto-indexes it
-      CREATE INDEX IF NOT EXISTS idx_ip_date ON ip_daily_stats(date, ip, requests, errors, total_latency_ms);
-      CREATE INDEX IF NOT EXISTS idx_key_date ON key_daily_stats(date, key_masked, requests, errors);
-      CREATE INDEX IF NOT EXISTS idx_model_date ON model_daily_stats(date, model, requests, errors);
-    `);
+    // Covering composite indexes for range aggregation queries
+    db.run('CREATE INDEX IF NOT EXISTS idx_ip_date ON ip_daily_stats(date, ip, requests, errors, total_latency_ms)');
+    db.run('CREATE INDEX IF NOT EXISTS idx_key_date ON key_daily_stats(date, key_masked, requests, errors)');
+    db.run('CREATE INDEX IF NOT EXISTS idx_model_date ON model_daily_stats(date, model, requests, errors)');
 
-    // Performance pragmas (set after tables exist, to avoid being overridden)
-    db.pragma('cache_size = -64000'); // 64MB page cache (better-sqlite3 default is 16MB)
-    db.pragma('temp_store = MEMORY'); // Temp tables/indices in memory
-
-    // Prepare statements for performance
-    stmtUpsertDaily = db.prepare(`
-      INSERT INTO daily_stats (date, total_requests, success_count, error_count, total_latency_ms)
-      VALUES (@date, 1, @success, @error, @latency)
-      ON CONFLICT(date) DO UPDATE SET
-        total_requests = total_requests + 1,
-        success_count = success_count + @success,
-        error_count = error_count + @error,
-        total_latency_ms = total_latency_ms + @latency
-    `);
-
-    stmtUpsertIp = db.prepare(`
-      INSERT INTO ip_daily_stats (date, ip, requests, errors, total_latency_ms)
-      VALUES (@date, @ip, 1, @error, @latency)
-      ON CONFLICT(date, ip) DO UPDATE SET
-        requests = requests + 1,
-        errors = errors + @error,
-        total_latency_ms = total_latency_ms + @latency
-    `);
-
-    stmtUpsertKey = db.prepare(`
-      INSERT INTO key_daily_stats (date, key_masked, requests, errors)
-      VALUES (@date, @key_masked, 1, @error)
-      ON CONFLICT(date, key_masked) DO UPDATE SET
-        requests = requests + 1,
-        errors = errors + @error
-    `);
-
-    stmtUpsertModel = db.prepare(`
-      INSERT INTO model_daily_stats (date, model, requests, errors)
-      VALUES (@date, @model, 1, @error)
-      ON CONFLICT(date, model) DO UPDATE SET
-        requests = requests + 1,
-        errors = errors + @error
-    `);
-
-    stmtSelectDaily = db.prepare(`
-      SELECT
-        date,
-        total_requests as total,
-        success_count as success,
-        error_count as error,
-        CASE WHEN total_requests > 0 THEN total_latency_ms / total_requests ELSE 0 END as avgLatency
-      FROM daily_stats
-      WHERE date BETWEEN @start AND @end
-      ORDER BY date
-    `);
-
-    stmtSelectIp = db.prepare(`
-      SELECT
-        ip,
-        SUM(requests) as requests,
-        SUM(errors) as errors,
-        CASE WHEN SUM(requests) > 0 THEN SUM(total_latency_ms) / SUM(requests) ELSE 0 END as avgLatency
-      FROM ip_daily_stats
-      WHERE date BETWEEN @start AND @end
-      GROUP BY ip
-      ORDER BY requests DESC
-    `);
-
-    stmtSelectKey = db.prepare(`
-      SELECT
-        key_masked as key,
-        SUM(requests) as requests,
-        SUM(errors) as errors
-      FROM key_daily_stats
-      WHERE date BETWEEN @start AND @end
-      GROUP BY key_masked
-      ORDER BY requests DESC
-    `);
-
-    stmtSelectModel = db.prepare(`
-      SELECT
-        model,
-        SUM(requests) as requests,
-        SUM(errors) as errors
-      FROM model_daily_stats
-      WHERE date BETWEEN @start AND @end
-      GROUP BY model
-      ORDER BY requests DESC
-    `);
-
-    stmtSelectSummary = db.prepare(`
-      SELECT
-        SUM(total_requests) as total,
-        SUM(success_count) as success,
-        SUM(error_count) as error,
-        CASE WHEN SUM(total_requests) > 0 THEN SUM(total_latency_ms) / SUM(total_requests) ELSE 0 END as avgLatency
-      FROM daily_stats
-      WHERE date BETWEEN @start AND @end
-    `);
+    // Persist the (possibly newly created) schema so a crash before
+    // the first flush doesn't leave the file missing entirely.
+    saveToDisk();
 
     // Start batch flush timer
     flushTimer = setInterval(() => {
@@ -299,7 +324,8 @@ function recordRequest({ ip, model, key, status, latencyMs }) {
 }
 
 /**
- * Flush queued requests to database
+ * Flush queued requests to database in a single transaction,
+ * then persist to disk.
  */
 function flush() {
   if (!isInitialized || requestQueue.length === 0) {
@@ -309,40 +335,33 @@ function flush() {
   const batch = requestQueue.splice(0, requestQueue.length);
 
   try {
-    // Use transaction for atomic batch write
-    const transaction = db.transaction((items) => {
-      for (const item of items) {
-        stmtUpsertDaily.run({
-          date: item.date,
-          success: item.success,
-          error: item.error,
-          latency: item.latency
-        });
+    db.run('BEGIN TRANSACTION');
 
-        stmtUpsertIp.run({
-          date: item.date,
-          ip: item.ip,
-          error: item.error,
-          latency: item.latency
-        });
+    for (const item of batch) {
+      db.run(SQL_UPSERT_DAILY, [
+        item.date, item.success, item.error, item.latency,
+        item.success, item.error, item.latency
+      ]);
 
-        stmtUpsertKey.run({
-          date: item.date,
-          key_masked: item.key_masked,
-          error: item.error
-        });
+      db.run(SQL_UPSERT_IP, [
+        item.date, item.ip, item.error, item.latency,
+        item.error, item.latency
+      ]);
 
-        stmtUpsertModel.run({
-          date: item.date,
-          model: item.model,
-          error: item.error
-        });
-      }
-    });
+      db.run(SQL_UPSERT_KEY, [item.date, item.key_masked, item.error]);
 
-    transaction(batch);
+      db.run(SQL_UPSERT_MODEL, [item.date, item.model, item.error]);
+    }
+
+    db.run('COMMIT');
+
+    // Persist after successful flush
+    saveToDisk();
+
     console.log(`[db] Flushed ${batch.length} requests to database`);
   } catch (err) {
+    // Best-effort rollback before re-queuing the batch
+    try { db.run('ROLLBACK'); } catch (_) { /* ignore */ }
     console.error('[db] Failed to flush requests:', err.message);
     // Put failed items back at front of queue
     requestQueue.unshift(...batch);
@@ -366,7 +385,7 @@ function getDailyStats(startDate, endDate) {
   try {
     flush(); // Ensure all pending data is written
     const range = getDefaultDateRange(startDate, endDate);
-    return stmtSelectDaily.all({ start: range.start, end: range.end });
+    return rowsFromExec(db.exec(SQL_SELECT_DAILY, [range.start, range.end]));
   } catch (err) {
     console.error('[db] Failed to get daily stats:', err.message);
     return [];
@@ -388,7 +407,7 @@ function getIpStats(startDate, endDate) {
   try {
     flush(); // Ensure all pending data is written
     const range = getDefaultDateRange(startDate, endDate);
-    return stmtSelectIp.all({ start: range.start, end: range.end });
+    return rowsFromExec(db.exec(SQL_SELECT_IP, [range.start, range.end]));
   } catch (err) {
     console.error('[db] Failed to get IP stats:', err.message);
     return [];
@@ -410,7 +429,7 @@ function getKeyStats(startDate, endDate) {
   try {
     flush(); // Ensure all pending data is written
     const range = getDefaultDateRange(startDate, endDate);
-    return stmtSelectKey.all({ start: range.start, end: range.end });
+    return rowsFromExec(db.exec(SQL_SELECT_KEY, [range.start, range.end]));
   } catch (err) {
     console.error('[db] Failed to get key stats:', err.message);
     return [];
@@ -432,7 +451,7 @@ function getModelStats(startDate, endDate) {
   try {
     flush(); // Ensure all pending data is written
     const range = getDefaultDateRange(startDate, endDate);
-    return stmtSelectModel.all({ start: range.start, end: range.end });
+    return rowsFromExec(db.exec(SQL_SELECT_MODEL, [range.start, range.end]));
   } catch (err) {
     console.error('[db] Failed to get model stats:', err.message);
     return [];
@@ -454,7 +473,8 @@ function getSummary(startDate, endDate) {
   try {
     flush(); // Ensure all pending data is written
     const range = getDefaultDateRange(startDate, endDate);
-    const result = stmtSelectSummary.get({ start: range.start, end: range.end });
+    const rows = rowsFromExec(db.exec(SQL_SELECT_SUMMARY, [range.start, range.end]));
+    const result = rows.length > 0 ? rows[0] : {};
     return {
       total: result.total || 0,
       success: result.success || 0,
@@ -470,8 +490,8 @@ function getSummary(startDate, endDate) {
 // ─── Cleanup ──────────────────────────────────────────────────────
 
 /**
- * Close the database connection
- * Flushes pending writes before closing
+ * Close the database connection.
+ * Flushes pending writes and saves to disk before closing.
  */
 function close() {
   if (!isInitialized) {
@@ -485,7 +505,7 @@ function close() {
       flushTimer = null;
     }
 
-    // Flush remaining requests
+    // Flush remaining requests (also saves to disk)
     flush();
 
     // Close database

@@ -37,9 +37,8 @@ if [ ! -d "$SCRIPT_DIR/node_modules" ]; then
     echo "  [INFO] Running npm install (may take 1-3 min on first run)..."
     echo ""
 
-    # --build-from-source: compile better-sqlite3 locally, no GitHub download needed
-    # This is critical for servers without GitHub access (e.g. China mainland)
-    if npm install --build-from-source; then
+    # sql.js is pure JavaScript/WebAssembly — no native compilation needed
+    if npm install; then
         echo ""
         echo "  [OK] Dependencies installed successfully."
     else
@@ -47,10 +46,6 @@ if [ ! -d "$SCRIPT_DIR/node_modules" ]; then
         echo ""
         echo "  Common fixes:"
         echo "    - npm mirror: npm config set registry https://registry.npmmirror.com"
-        echo "    - Build tools required (better-sqlite3 compiles from source):"
-        echo "      Linux:  apt install -y build-essential python3"
-        echo "      macOS:  xcode-select --install"
-        echo "      Win:    Install Visual Studio Build Tools (C++ workload)"
         echo ""
         exit 1
     fi
