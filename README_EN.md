@@ -34,7 +34,8 @@ Simply run this proxy on a team server, point all members' CLI tools to it, and 
 - **2D Rotation Matrix** — Provider × Model combinations auto-rotate; when one dimension exhausts, switch to the other
 - **Team Quota Pooling** — N members' API Keys = N× available quota, maximizing Coding Plan value
 - **Independent Cooldown Tracking** — Each (Provider, Model) pair tracked independently, no interference
-- **Auto Recovery** — Automatically switches back to primary Provider + Model after cooldown expires
+- **Smart Cooldown Recovery** — Prefers upstream-provided recovery times, auto-extends on repeated rate limits, restores primary config after cooldown
+- **No-Interruption Failover** — Even when every key is rate-limited, the proxy holds the connection open and waits rather than surfacing the error and interrupting the task
 - **Transparent Proxy** — No client config changes needed, just one env var `*_BASE_URL`
 - **Multi-CLI Compatible** — Supports Claude Code, Codex, Cursor, and any OpenAI / Anthropic-compatible client
 - **Responses API Conversion** — Automatically converts Codex's Responses API to Chat Completions, compatible with all upstream providers
@@ -120,7 +121,7 @@ Flattened target list (tried in order):
 **Rotation rules (dynamic queue algorithm):**
 1. Initial queue follows config order: P0/m0 → P0/m1 → P1/m0 → P1/m1 → ...
 2. Each request picks the first non-cooled target from the queue
-3. On error (429/524/529) → target enters cooldown → **moved to queue tail**
+3. On error (429/524/529) → target enters cooldown (duration auto-tuned from upstream hints) → **moved to queue tail**
 4. Every `queue-reset-interval-seconds` (default 600s), **all** targets are **reset to config order** — prevents failed models from being stuck at the tail while a weak fallback keeps getting used
 5. Cooled targets remain eligible after cooldown; periodic full reset returns every model (including P0) to its configured priority
 
@@ -186,9 +187,11 @@ Claude Code sends `POST /v1/messages` to the proxy. The proxy:
 3. Forwards to the real API
 4. Returns the response (or retries on 429 / 524 / 529)
 
+On a rate limit, the proxy cools the target (duration based on `limiter-recovery-seconds`, preferring any explicit recovery time from the upstream, auto-extending on repeated limits) and retries with the next target. If every target is cooling, it holds the connection open and keeps retrying instead of returning the error.
+
 ### Step 5: Cooldown Recovery
 
-After `limiter-recovery-seconds`, cooled-down targets automatically recover. The primary target is restored.
+After the cooldown expires, cooled-down targets automatically recover. The primary target is restored.
 
 ---
 
@@ -302,7 +305,7 @@ API Key:   dummy (any non-empty value)
 - All clients share one proxy deployment — no need to install anywhere else
 - Proxy auto-handles auth header format (`Authorization: Bearer` and `x-api-key` both supported)
 - Proxy auto-handles model validation (`GET /v1/models` returns configured model list)
-- Proxy auto-handles 429 rate limit / 524 timeout / 529 overloaded switching — fully transparent to clients
+- Proxy auto-handles 429 rate limit / 524 timeout / 529 overloaded switching — fully transparent to clients; even when all keys are rate-limited, it waits rather than interrupting
 
 ---
 
@@ -345,12 +348,12 @@ Full config options:
 | `[].api-key` | — | Provider's API key |
 | `[].models` | — | Available models (priority order) |
 | `[].openai-models` | _(optional)_ | OpenAI-format model list. If set, used for OpenAI requests; if missing, `models` is used for both formats; empty list `[]` means no OpenAI support for this provider |
-| `limiter-recovery-seconds` | `300` | Cooldown recovery time (seconds) |
+| `limiter-recovery-seconds` | `300` | Base cooldown time (seconds). The actual cooldown is auto-tuned: it prefers any explicit recovery time returned by the upstream and auto-extends on repeated rate limits (max 2 days) |
 | `queue-reset-interval-seconds` | `600` | Interval to reset **all** targets back to config order (seconds) — prevents failed models from being stuck at the tail while a weak fallback keeps getting used. The old `p0-reset-interval-seconds` is kept as a backward-compat alias |
 | `textOnlyModels` | `["deepseek-v4-pro","deepseek-v4-flash","deepseek-v3.2"]` | Text-only models. Proxy auto-strips multimodal content (images, documents, base64) before forwarding to these models |
 | `port` | `9982` | Proxy listen port |
 | `bind` | `0.0.0.0` | Listen address (all interfaces) |
-| `maxRetries` | `20` | Max rotation attempts per request |
+| `maxRetries` | `100` | Max rotation attempts per request |
 | `requestTimeoutMs` | `300000` | Upstream timeout (ms) |
 | `auto-restart-on-error-minutes` | `5` | Auto-restart the proxy process after this many minutes of persistent upstream connection errors (0 = disabled). Any successful response resets the error counter |
 | `admin-password` | `112233` | Admin password for saving config via Web UI. **Change the default**; never returned by `GET /api/config`, required on `PUT /api/config`. To change it, edit `config.json` directly |
@@ -554,6 +557,18 @@ Changes to `config.json` take effect immediately — no restart needed.
 
 
 ## Changelog
+
+### 2026-12-02
+
+- **🛡️ Agent-safe persistent retry (no task interruption)**:
+  - Previously, when every target entered cooldown, the proxy returned the upstream error to the client, interrupting Claude Code / Codex tasks
+  - Now even when all targets are cooling, the proxy holds the connection open, waits for recovery, and keeps retrying — it no longer surfaces the error to the client
+  - Connection errors (ECONNRESET / EPIPE) and request timeouts also no longer return 502/504 directly; instead they cool the target and switch to retry
+- **🧠 Smart cooldown duration**:
+  - `limiter-recovery-seconds` is now a base cooldown; the actual cooldown auto-tunes: it prefers the explicit recovery time in upstream rate-limit responses (e.g. "usable again after 2026-12-04") and applies exponential backoff on repeated limits, capped at 2 days
+- **🩹 reasoning_content self-heal**:
+  - When a thinking model's request is rejected by LiteLLM due to `reasoning_content` round-trip, the proxy strips that field and retries in non-thinking mode to avoid interrupting the task
+- **⚙️ `maxRetries` default 20 → 100**: supports multi-target rotation, with a 10-minute total-wait budget as the ultimate safety net
 
 ### 2026-12-01
 

@@ -98,7 +98,7 @@ const MIME = {
 const DEFAULTS = {
   port: 9982,
   bind: '0.0.0.0',
-  maxRetries: 20,
+  maxRetries: 100,  // high limit — MAX_TOTAL_WAIT_MS (10min) is the real safety net
   requestTimeoutMs: 300000,
   'limiter-recovery-seconds': 300,
   'p0-reset-interval-seconds': 600,  // backward-compat alias of queue-reset-interval-seconds
@@ -214,6 +214,8 @@ const state = {
   cooldowns: new Map(),
   /** Map<targetKey, 401 error count> — track consecutive 401 errors per target */
   auth401Counts: new Map(),
+  /** Map<targetKey, consecutive 429 count> — for exponential backoff on repeated 429s */
+  consecutive429Counts: new Map(),
   /** Timer for periodic P0 reset */
   queueResetTimer: null,
   /** Last config providers hash — for detecting config changes */
@@ -464,11 +466,11 @@ function getCooldownDelayMs(targetKey) {
 }
 
 /**
- * Upper bound on how long we'll hold a client connection waiting for a cooled
- * target to recover. Beyond this the client (Claude Code / agent) likely times
- * out anyway, so we surface the error instead of hanging forever.
+ * Absolute maximum time we'll hold a single client request open across all
+ * retries and desperation cycles. Beyond this the client has almost certainly
+ * timed out, so we surface the error rather than hang forever.
  */
-const MAX_COOLDOWN_WAIT_MS = 120 * 1000;
+const MAX_TOTAL_WAIT_MS = 10 * 60 * 1000;
 
 /** Detect request format from URL path */
 function detectFormat(reqUrl) {
@@ -484,11 +486,77 @@ function detectFormat(reqUrl) {
  * 2. Move to end of queue so other targets get tried first
  * `cooldownSec` optionally overrides `limiter-recovery-seconds` (e.g. a short
  * cooldown for transient 5xx faults vs. the full window for rate limits).
+ * `errorBody` optionally provides the raw error response text so we can extract
+ * the actual recovery time (e.g. "2026-12-04 15:57:34 后可继续使用" from 429 responses).
+ * `is429` when true, enables exponential backoff for repeated rate limits without
+ * explicit recovery times (the target keeps getting 429'd with no date info).
  */
-function markTargetCooled(targetKey, config, cooldownSec) {
-  const recoverySec = cooldownSec || config['limiter-recovery-seconds'] || 300;
+function markTargetCooled(targetKey, config, cooldownSec, errorBody, is429) {
+  const baseCooldown = cooldownSec || config['limiter-recovery-seconds'] || 300;
+  let recoverySec = baseCooldown;
+  let usedExplicit = false;
+
+  // 1) Try to extract actual recovery time from error messages
+  if (errorBody) {
+    const extractedSec = extractRecoverySeconds(errorBody);
+    if (extractedSec > 0) {
+      recoverySec = extractedSec;
+      usedExplicit = true;
+      // Reset consecutive 429 count — we know the real cooldown now
+      state.consecutive429Counts.delete(targetKey);
+      log('info', `  Extracted recovery time from error: ${Math.ceil(extractedSec / 60)}min cooldown for ${targetKey}`);
+    }
+  }
+
+  // 2) Exponential backoff for repeated 429s without explicit recovery time
+  if (is429 && !usedExplicit) {
+    const count = (state.consecutive429Counts.get(targetKey) || 0) + 1;
+    state.consecutive429Counts.set(targetKey, count);
+    if (count > 1) {
+      // base * 2^(count-1), capped at 2 days. The 2-day cap means if the operator
+      // manually resets quota mid-cycle, the target becomes usable again within a
+      // day rather than staying cooled for the full 7 days.
+      const backoffSec = Math.min(baseCooldown * Math.pow(2, count - 1), 2 * 24 * 3600);
+      log('warn', `  [backoff] ${targetKey}: 429 #${count} — cooldown extended to ${Math.ceil(backoffSec / 60)}min`);
+      recoverySec = backoffSec;
+    }
+  } else if (!is429) {
+    // Non-429 errors: reset the 429 counter (a success-path error breaks the streak)
+    state.consecutive429Counts.delete(targetKey);
+  }
+
   state.cooldowns.set(targetKey, Date.now() + recoverySec * 1000);
   moveTargetToEnd(targetKey);
+}
+
+/**
+ * Reset consecutive 429 count for a target (called on successful request).
+ */
+function reset429Count(targetKey) {
+  state.consecutive429Counts.delete(targetKey);
+}
+
+/**
+ * Extract recovery time in seconds from 429 error messages.
+ * Handles patterns like:
+ *   - "已达到 7 天使用上限，2026-12-04 15:57:34 后可继续使用"
+ *   - "2026-12-02 22:59:58 后可继续使用"
+ * Returns the number of seconds until the recovery time, or 0 if not found.
+ */
+function extractRecoverySeconds(errorText) {
+  if (!errorText) return 0;
+  // Match datetime patterns like "2026-12-04 15:57:34" or "2026-12-04 15:57:34"
+  const match = errorText.match(/(\d{4}-\d{2}-\d{2})[\sT]+(\d{2}:\d{2}:\d{2})/);
+  if (!match) return 0;
+  const recoveryDate = new Date(`${match[1]}T${match[2]}`);
+  if (isNaN(recoveryDate.getTime())) return 0;
+  const now = new Date();
+  const diffMs = recoveryDate.getTime() - now.getTime();
+  if (diffMs <= 0) return 0;
+  // Cap at 2 days: if the operator manually resets quota mid-cycle, the target
+  // becomes usable again within a day instead of staying cooled for the full period.
+  const diffSec = Math.min(diffMs / 1000, 2 * 24 * 3600);
+  return Math.ceil(diffSec);
 }
 
 /**
@@ -1707,11 +1775,13 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
         const resBody = Buffer.concat(resChunks);
 
         if (SWITCH_STATUS_CODES.has(statusCode) && attempt < config.maxRetries) {
-          markTargetCooled(target.key, config);
-          log('rate-limited', `${targetLabel(target, config)} → status ${statusCode}, cooldown ${config['limiter-recovery-seconds'] || 300}s`);
+          const errText429 = resBody.toString('utf-8');
+          markTargetCooled(target.key, config, undefined, errText429, true);
+          const cooldownDisplay = Math.ceil((state.cooldowns.get(target.key) - Date.now()) / 1000);
+          log('rate-limited', `${targetLabel(target, config)} → status ${statusCode}, cooldown ${cooldownDisplay}s`);
           log('info', `  Was: ${targetDetails(target)}`);
           const next = resolveTarget(config, detectFormat(clientReq.url));
-          if (next && next.key !== target.key) {
+          if (next) {
             log('retry', `Retrying with ${targetLabel(next, config)}...`);
             log('info', `  Now: ${targetDetails(next)}`);
             retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
@@ -1727,7 +1797,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
             log('warn', `${targetLabel(target, config)} → 401 Unauthorized (${MAX_401_RETRIES} retries), switching to next key`);
             log('info', `  Was: ${targetDetails(target)}`);
             const next = resolveTarget(config, detectFormat(clientReq.url));
-            if (next && next.key !== target.key) {
+            if (next) {
               log('retry', `Retrying with ${targetLabel(next, config)}...`);
               log('info', `  Now: ${targetDetails(next)}`);
               retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
@@ -1769,6 +1839,19 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
           }
         }
 
+        // Self-heal: reasoning_content round-trip error from LiteLLM/vLLM.
+        // Strip reasoning_content from all assistant messages and retry — this is
+        // a nuclear option but prevents agent interruption when we can't correctly
+        // round-trip the thinking content through the gateway.
+        if (statusCode === 400 && /reasoning_content/.test(errText) && attempt < config.maxRetries + 5) {
+          const strippedBody = stripReasoningContent(body);
+          if (strippedBody) {
+            log('warn', `[self-heal] reasoning_content round-trip error — stripping and retrying [${targetLabel(target, config)}] (attempt ${attempt + 1})`);
+            proxyToUpstream(clientReq, clientRes, strippedBody, originalModel, target, config, attempt + 1, isResponsesApi, modifiedUrl);
+            return;
+          }
+        }
+
         // Compatibility-error failover: when the error looks like a compatibility /
         // request-shape issue (LiteLLM internal errors, invalid request, reasoning_content
         // errors, etc.) but we couldn't extract a specific field to strip, fail over to
@@ -1777,7 +1860,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
           if (isCompatibilityError(errText)) {
             markTargetCooled(target.key, config, statusCode >= 500 ? 60 : 30);
             const next = resolveTarget(config, detectFormat(clientReq.url));
-            if (next && next.key !== target.key) {
+            if (next) {
               log('warn', `[compat-failover] Compatibility error ${statusCode} from ${targetLabel(target, config)} — failing over to ${targetLabel(next, config)}`);
               log('info', `  Error detail: ${errText.slice(0, 300)}`);
               retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
@@ -1796,7 +1879,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
             attempt < config.maxRetries) {
           markTargetCooled(target.key, config, statusCode >= 500 ? 60 : undefined);
           const next = resolveTarget(config, detectFormat(clientReq.url));
-          if (next && next.key !== target.key) {
+          if (next) {
             log('error', `Upstream error ${statusCode} from ${targetLabel(target, config)} — failing over to ${targetLabel(next, config)}`);
             log('info', `  Error detail: ${errText.slice(0, 300)}`);
             retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
@@ -1819,9 +1902,10 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
         }
 
         // Forward response to client
-        // Reset 401 counter on success
+        // Reset 401 and 429 counters on success
         if (finalStatusCode >= 200 && finalStatusCode < 300) {
           reset401Count(target.key);
+          reset429Count(target.key);
           recordUpstreamSuccess();
         } else if (finalStatusCode >= 400) {
           // Log upstream error body for diagnosis (truncated to avoid log spam)
@@ -1862,7 +1946,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
     if (!clientRes.headersSent && attempt < config.maxRetries) {
       markTargetCooled(target.key, config);
       const next = resolveTarget(config, detectFormat(clientReq.url));
-      if (next && next.key !== target.key) {
+      if (next) {
         log('retry', `Connection failed, retrying with ${targetLabel(next, config)}...`);
         retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
         return;
@@ -1881,6 +1965,15 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
     log('warn', `Upstream request timeout after ${config.requestTimeoutMs}ms [${targetLabel(target, config)} → ${fullUrl}]`);
     recordUpstreamConnectionError();
     upstreamReq.destroy();
+    if (!clientRes.headersSent && attempt < config.maxRetries) {
+      markTargetCooled(target.key, config, 60); // short cooldown for timeout
+      const next = resolveTarget(config, detectFormat(clientReq.url));
+      if (next) {
+        log('retry', `Timeout, retrying with ${targetLabel(next, config)}...`);
+        retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
+        return;
+      }
+    }
     if (!clientRes.headersSent) {
       clientRes.writeHead(504, { 'Content-Type': 'application/json' });
       safeEnd(clientRes, JSON.stringify({ error: { type: 'timeout_error', message: 'Upstream timeout' } }));
@@ -1905,11 +1998,13 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
     const chunks = [];
     upstreamRes.on('data', (c) => chunks.push(c));
     upstreamRes.on('end', () => {
-      markTargetCooled(target.key, config);
-      log('rate-limited', `${targetLabel(target, config)} → status ${upstreamRes.statusCode}, cooldown (stream)`);
+      const streamErrText = Buffer.concat(chunks).toString('utf-8');
+      markTargetCooled(target.key, config, undefined, streamErrText, true);
+      const cooldownDisplay = Math.ceil((state.cooldowns.get(target.key) - Date.now()) / 1000);
+      log('rate-limited', `${targetLabel(target, config)} → status ${upstreamRes.statusCode}, cooldown ${cooldownDisplay}s (stream)`);
       log('info', `  Was: ${targetDetails(target)}`);
       const next = resolveTarget(config, detectFormat(clientReq.url));
-      if (next && next.key !== target.key) {
+      if (next) {
         log('retry', `Stream got 429, retrying with ${targetLabel(next, config)}...`);
         log('info', `  Now: ${targetDetails(next)}`);
         retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
@@ -1933,7 +2028,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
         log('warn', `${targetLabel(target, config)} → 401 Unauthorized (${MAX_401_RETRIES} retries), switching to next key (stream)`);
         log('info', `  Was: ${targetDetails(target)}`);
         const next = resolveTarget(config, detectFormat(clientReq.url));
-        if (next && next.key !== target.key) {
+        if (next) {
           log('retry', `Stream got 401, retrying with ${targetLabel(next, config)}...`);
           log('info', `  Now: ${targetDetails(next)}`);
           retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
@@ -1977,6 +2072,15 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
           return;
         }
       }
+      // Self-heal: reasoning_content round-trip error (streaming path)
+      if (/reasoning_content/.test(errText)) {
+        const strippedBody = stripReasoningContent(body);
+        if (strippedBody) {
+          log('warn', `[self-heal/stream] reasoning_content round-trip error — stripping and retrying [${targetLabel(target, config)}]`);
+          proxyToUpstream(clientReq, clientRes, strippedBody, originalModel, target, config, attempt + 1, isResponsesApi, modifiedUrl);
+          return;
+        }
+      }
       log('error', `  Upstream error 400 from ${targetLabel(target, config)}: ${errText.slice(0, 500)}`);
       // Fail over to the next target rather than interrupting the client task —
       // a 400 from one model (e.g. thinking-mode reasoning round-trip) is often
@@ -1984,7 +2088,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
       if (attempt < config.maxRetries + 5) {
         markTargetCooled(target.key, config, isCompatibilityError(errText) ? 30 : undefined);
         const next = resolveTarget(config, detectFormat(clientReq.url));
-        if (next && next.key !== target.key) {
+        if (next) {
           log('retry', `Stream error 400, retrying with ${targetLabel(next, config)}...`);
           retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
           return;
@@ -2012,7 +2116,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
       if (attempt < maxAttempts) {
         markTargetCooled(target.key, config, upstreamRes.statusCode >= 500 ? 60 : (isCompat ? 30 : undefined));
         const next = resolveTarget(config, detectFormat(clientReq.url));
-        if (next && next.key !== target.key) {
+        if (next) {
           if (isCompat) {
             log('warn', `[compat-failover/stream] Compatibility error ${upstreamRes.statusCode} — failing over to ${targetLabel(next, config)}`);
           }
@@ -2038,6 +2142,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
   };
   clientRes.writeHead(upstreamRes.statusCode, streamHeaders);
   // Stream started successfully (past all error checks) — break error streak
+  reset429Count(target.key);
   recordUpstreamSuccess();
 
   // For Responses API streaming conversion
@@ -2759,6 +2864,30 @@ function isCompatibilityError(bodyText) {
 }
 
 /**
+ * Strip `reasoning_content` from all assistant messages in a request body.
+ * This is a "nuclear option" for when LiteLLM/vLLM rejects a multi-turn
+ * conversation with "reasoning_content in the thinking mode must be passed back"
+ * — if we can't round-trip the reasoning content correctly, drop it entirely
+ * and retry as a non-thinking request rather than returning the error to the agent.
+ * Returns null if no reasoning_content was found or the body is not valid JSON.
+ */
+function stripReasoningContent(body) {
+  let parsed;
+  try { parsed = JSON.parse(body.toString('utf-8')); } catch { return null; }
+  if (!Array.isArray(parsed.messages)) return null;
+  let stripped = false;
+  for (const msg of parsed.messages) {
+    if (msg.role === 'assistant' && msg.reasoning_content) {
+      delete msg.reasoning_content;
+      stripped = true;
+    }
+  }
+  if (!stripped) return null;
+  log('warn', `[self-heal] Stripped reasoning_content from assistant messages to recover from LiteLLM round-trip error`);
+  return Buffer.from(JSON.stringify(parsed), 'utf-8');
+}
+
+/**
  * Remove a top-level field from a JSON request body and return a new Buffer.
  * Returns null if the field is absent or the body is not valid JSON.
  */
@@ -2937,21 +3066,91 @@ function stripImageContent(body, config) {
 
 /** Retry the request with a different target (provider + model) */
 function retryWithTarget(clientReq, clientRes, body, originalModel, newTarget, config, attempt, isResponsesApi, modifiedUrl) {
-  // If the chosen target is still cooling down (e.g. all other targets are in
-  // cooldown and resolveTarget returned the earliest-recovering one), hold the
-  // client connection open and retry once it recovers. This is what keeps an
-  // agent task alive during a provider-wide rate-limit burst instead of surfacing
-  // the 429 and interrupting it. Capped so we don't hang past the client's timeout.
+  // ── Track per-request start time for total-wait budget ──
+  if (!clientReq._retryStartMs) {
+    clientReq._retryStartMs = Date.now();
+    clientReq._triedTargets = new Set();
+  }
+
+  // ── Total wait budget check ──
+  const elapsedMs = Date.now() - clientReq._retryStartMs;
+  if (elapsedMs > MAX_TOTAL_WAIT_MS) {
+    log('warn', `[desperation] Total wait ${Math.ceil(elapsedMs / 1000)}s exceeded ${MAX_TOTAL_WAIT_MS / 1000}s budget — giving up on this request`);
+    if (!clientRes.headersSent) {
+      clientRes.writeHead(503, { 'Content-Type': 'application/json' });
+      safeEnd(clientRes, JSON.stringify({
+        error: { type: 'proxy_timeout', message: `All targets exhausted after ${Math.ceil(elapsedMs / 1000)}s of retries` }
+      }));
+    } else {
+      safeEnd(clientRes);
+    }
+    flushReqErrorLog(clientReq, true);
+    return;
+  }
+
+  // ── Desperation mode: track tried targets, preserve cooldowns ──
+  clientReq._triedTargets.add(newTarget.key);
+  const format = detectFormat(clientReq.url);
+  const targetFormat = format === 'responses' ? 'openai' : format;
+  const allTargets = buildTargets(config, targetFormat);
+  if (allTargets.length > 0 && clientReq._triedTargets.size >= allTargets.length) {
+    // Full cycle — every target has been tried and failed. Reset the tracker
+    // but keep cooldowns intact (429 cooldowns should be respected, not cleared).
+    log('warn', `[desperation] All ${clientReq._triedTargets.size} targets tried — starting another cycle (cooldowns preserved)`);
+    clientReq._triedTargets = new Set();
+    clientReq._triedTargets.add(newTarget.key);
+  }
+
+  // ── Cooldown wait with SSE heartbeat ──
   const delayMs = getCooldownDelayMs(newTarget.key);
   if (delayMs > 0) {
-    if (delayMs > MAX_COOLDOWN_WAIT_MS) {
-      log('warn', `Target ${targetLabel(newTarget, config)} recovers in ${Math.ceil(delayMs / 1000)}s — beyond ${MAX_COOLDOWN_WAIT_MS / 1000}s wait cap; retrying anyway`);
-    } else {
-      log('recovery', `Holding ${Math.ceil(delayMs / 1000)}s until ${targetLabel(newTarget, config)} recovers, then retrying…`);
-      setTimeout(() => retryWithTarget(clientReq, clientRes, body, originalModel, newTarget, config, attempt, isResponsesApi, modifiedUrl), delayMs + 100);
+    // Wait for cooldown, but cap at remaining time budget
+    const remainingBudget = MAX_TOTAL_WAIT_MS - elapsedMs;
+    const actualDelay = Math.min(delayMs, remainingBudget);
+
+    if (actualDelay <= 0) {
+      // Budget exhausted — give up
+      log('warn', `[desperation] Total wait budget exhausted after ${Math.ceil(elapsedMs / 1000)}s — giving up on this request`);
+      if (!clientRes.headersSent) {
+        clientRes.writeHead(503, { 'Content-Type': 'application/json' });
+        safeEnd(clientRes, JSON.stringify({
+          error: { type: 'proxy_timeout', message: `All targets exhausted after ${Math.ceil(elapsedMs / 1000)}s of retries` }
+        }));
+      } else {
+        safeEnd(clientRes);
+      }
+      flushReqErrorLog(clientReq, true);
       return;
     }
+
+    log('recovery', `Holding ${Math.ceil(actualDelay / 1000)}s until ${targetLabel(newTarget, config)} recovers, then retrying…`);
+
+    // For streaming clients: send SSE heartbeat comments to prevent timeout.
+    // We detect streaming by checking if headers are already set for SSE, or
+    // if the request's Accept header prefers event-stream.
+    const wantsSSE = (clientReq.headers && clientReq.headers.accept && clientReq.headers.accept.includes('text/event-stream'));
+    let heartbeatTimer = null;
+    if (wantsSSE || clientRes.headersSent) {
+      // Ensure SSE headers are sent so we can write comments
+      if (!clientRes.headersSent) {
+        clientRes.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+        });
+      }
+      heartbeatTimer = setInterval(() => {
+        try { clientRes.write(': [proxy] waiting for available model…\n\n'); } catch {}
+      }, 15000);
+    }
+
+    setTimeout(() => {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      retryWithTarget(clientReq, clientRes, body, originalModel, newTarget, config, attempt, isResponsesApi, modifiedUrl);
+    }, actualDelay + 100);
+    return;
   }
+
   let parsed;
   try {
     parsed = JSON.parse(body.toString('utf-8'));
@@ -3027,7 +3226,7 @@ ${C.bold}Config (config.json):${C.reset}
   limiter-recovery-seconds     Cooldown before restoring primary (default: 300)
   port                         Local listen port (default: 9982)
   bind                         Listen address (default: 127.0.0.1)
-  maxRetries                   Max rotation attempts per request (default: 20)
+  maxRetries                   Max rotation attempts per request (default: 100)
   requestTimeoutMs             Upstream timeout in ms (default: 300000)
 
 ${C.bold}Rotation order:${C.reset}
