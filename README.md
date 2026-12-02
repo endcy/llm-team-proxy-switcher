@@ -19,7 +19,7 @@
 | ❌ 团队成员各自部署代理，维护成本高 | ✅ 一台服务器部署，全团队共享 |
 | ❌ 不同成员用不同 Provider / 不同模型 | ✅ 每个 Provider 独立配置 base-url、key、模型列表 |
 | ❌ 限流恢复后需要手动切回主模型 | ✅ 冷却到期自动恢复首选配置 |
-| ❌ 需要安装额外依赖或复杂环境 | ✅ 零依赖，`node proxy.js` 即可运行 |
+| ❌ 需要安装额外依赖或复杂环境 | ✅ 核心代理零依赖，`node proxy.js` 即可运行（可选统计功能需 SQLite 依赖） |
 | ❌ 配置修改后需要重启服务 | ✅ config.json 热更新，保存即生效 |
 
 不想用CC Switch，那么现在，这个工具选择应该算不错！
@@ -43,7 +43,9 @@
 - **Web UI 管理** — 内置主页（实时状态）+ 配置编辑器（JSON 编辑 + 校验 + 保存）+ CLI 配置指南
 - **认证格式兼容** — 同时支持 `Authorization: Bearer` 和 `x-api-key`，自动检测并替换
 - **流式响应支持** — 完整支持 SSE streaming，不影响打字体验
-- **零依赖** — 纯 Node.js 内置模块，无需 `npm install`，单文件即可运行
+- **请求统计面板** — 内置 SQLite 统计，按日 / IP / Key / 模型统计请求量与错误量，可视化仪表盘（`/stats.html`）
+- **错误日志归档** — 请求报错自动写入独立错误日志 `log/error-YYYYMMDD.log`（按天归档），便于事后排查
+- **核心零依赖** — 代理转发本身只用 Node.js 内置模块；可选统计功能需 `better-sqlite3`（`start.sh` 会自动 `npm install`）
 
 
 ## 🎯 为什么需要这个工具？
@@ -54,14 +56,14 @@
 
 这正是本项目要做的事：**一个 JSON 配置文件 + 一个 JS 文件 + 一条启动命令**，即可让整个团队共享所有成员的 Coding Plan 配额，429 限流 / 524 超时 / 529 服务繁忙 / 401 认证失败时自动无缝切换。
 
-> 💡 **一句话优势：** 零依赖、单文件、秒级部署，不做 Token 计费，只做 Plan 套餐的配额叠加和限流切换——用最少的代码解决最痛的问题。
+> 💡 **一句话优势：** 核心零依赖、单文件、秒级部署，不做 Token 计费，只做 Plan 套餐的配额叠加和限流切换——用最少的代码解决最痛的问题。
 
 与同类工具相比，本项目的核心差异：
 
 | 维度 | 通用 LLM 代理工具 | 本项目 |
 |------|------------------|--------|
 | 定位 | Token 计费 / 通用 LLM 网关 | **Coding Plan 套餐限流切换** |
-| 依赖 | 数据库 + 框架 + Docker | **零依赖，`node proxy.js` 即可** |
+| 依赖 | 数据库 + 框架 + Docker | **核心零依赖，`node proxy.js` 即可（统计功能可选装 SQLite）** |
 | 部署 | 分钟级，需配置 DB / 后台 | **秒级，一个 JSON 配置搞定** |
 | 团队管理 | 用户 / 角色 / 令牌 / 账单 | **不需要——团队成员直接用** |
 | 学习成本 | 高（概念多、文档厚） | **极低（看 README 5 分钟上手）** |
@@ -236,13 +238,16 @@ nohup ./start.sh -d &        # 后台启动，日志输出到 ./log/llm-proxy.lo
 node proxy.js
 ```
 
-> **日志自动归档：** 日志文件超过 200MB 时自动归档为带时间戳的文件（如 `llm-proxy-20260618-193000.log`），当前日志重新开始写入。
+> **依赖自动安装：** `start.sh` 会在首次运行时自动检测并执行 `npm install`（安装 `better-sqlite3` 用于可选统计功能）。若编译失败会给出平台相关提示（Linux 需 `build-essential` + `python3`，Windows 需 Build Tools，macOS 需 Xcode CLT）。
+
+> **日志自动归档：** 日志文件超过 200MB 时自动归档为带时间戳的文件（如 `llm-proxy-20260618-193000.log`），当前日志重新开始写入。请求报错会额外写入 `log/error-YYYYMMDD.log`（按天归档）。
 
 代理启动后：
 - 监听在 `0.0.0.0:9982`（内网所有成员可访问）
 - 从 `config.json` 加载所有 Provider 配置（base-url、api-key、models）
 - 构建二维轮询矩阵：`[P0/model0, P0/model1, P1/model0, P1/model1, ...]`
-- 启动 Web UI（主页 `/`，配置页 `/config.html`）
+- 启动 Web UI（主页 `/`，配置页 `/config.html`，统计页 `/stats.html`）
+- 初始化统计数据库（`data/stats.db`，SQLite）
 - 开始监听 config.json 变化（热更新）
 
 ### 第二步：配置 Claude Code
@@ -640,6 +645,29 @@ curl http://127.0.0.1:9982/
 14:47:01 ↻ Primary recovered → P0/qwen3.7-plus
 ```
 
+## 请求统计面板
+
+代理内置一个基于 SQLite 的请求统计系统，用于追踪团队成员的使用情况。
+
+**访问地址：** `http://<proxy-ip>:9982/stats.html`
+
+**统计维度：**
+- **每日汇总** — 总请求量 / 成功量 / 错误量 / 平均延迟
+- **按 IP 统计** — 每个来源 IP 的请求量与错误量
+- **按 API Key 统计** — 每个 Key 的使用量（Key 已脱敏显示）
+- **按模型统计** — 各模型的请求分布
+
+**功能特性：**
+- 可视化仪表盘（Chart.js）：汇总卡片、每日趋势图、模型分布饼图、可排序表格
+- 日期范围筛选（默认最近 7 天，页面有「统计范围」徽章标识）
+- 60 秒自动刷新
+- 数据持久化到 SQLite（`data/stats.db`），重启不丢失
+- 批量写入（5 秒或 100 条触发），不影响代理转发性能
+
+**🔒 隐私保护：** 统计页面与「保存配置」共用 `admin-password` 管理员密码。首次查看时需输入密码，密码仅存于当前浏览器标签页（`sessionStorage`），关闭标签页即失效。统计 API（`/api/stats/*`）同样受密码保护，防止绕过前端直接调用。
+
+> **说明：** 统计功能依赖 `better-sqlite3`。若该依赖未安装或编译失败，代理会降级为无统计模式继续正常转发（不会影响代理核心功能），并在启动日志中提示。
+
 ## 团队部署
 
 将代理部署在一台内网服务器上，所有团队成员共享使用：
@@ -672,10 +700,11 @@ curl http://127.0.0.1:9982/
 ## 安全说明
 
 - 代理默认监听 `0.0.0.0`（内网可访问），如需限制本机使用可改为 `127.0.0.1`
-- 不存储请求日志，不记录请求体
+- 不存储请求体；请求日志仅记录来源 IP、状态码、模型、延迟等元数据
 - API Key 仅在转发时注入请求头，不持久化
-- 启动面板和 Web UI 仅显示 Key 前 10 位
+- 启动面板和 Web UI 仅显示 Key 前 10 位（统计面板按 Key 脱敏显示）
 - Web UI 配置页可查看完整 API Key，**建议仅在内网使用，不要暴露到公网**
+- 统计页面与统计 API（`/api/stats/*`）受 `admin-password` 保护，防止内部使用数据泄露
 
 ## 故障排除
 
@@ -693,6 +722,38 @@ curl http://127.0.0.1:9982/
 
 
 ## Changelog
+
+### 2026-12-01
+
+- **📊 新增请求统计面板**：
+  - 基于 SQLite（`better-sqlite3`）的请求统计，数据持久化到 `data/stats.db`
+  - 统计维度：每日汇总、按 IP、按 API Key（脱敏）、按模型
+  - 可视化仪表盘 `/stats.html`：汇总卡片、每日趋势图、模型分布饼图、可排序表格
+  - 支持日期范围筛选（默认最近 7 天），60 秒自动刷新
+  - 批量写入（5 秒或 100 条触发），不影响代理转发性能
+  - `start.sh` 首次运行自动 `npm install` 依赖
+- **🔒 统计隐私保护**：
+  - 统计页面与统计 API（`/api/stats/*`）受 `admin-password` 保护，与「保存配置」共用同一密码
+  - 前端密码弹窗，密码存于 `sessionStorage`（关闭标签页即失效），不持久化
+- **📝 错误日志独立归档**：
+  - 请求报错（4xx/5xx/连接错误/超时）自动写入 `log/error-YYYYMMDD.log`（按天归档）
+  - 记录完整请求流（request/warn/error/response），便于事后排查
+- **🐛 修复 reasoning_content 多轮对话丢失**：
+  - thinking 模型（DeepSeek V4 等）多轮对话需要回传 `reasoning_content`，此前被剥离导致 LiteLLM 报 `The reasoning_content in the thinking mode must be passed back`
+  - 现在保留 assistant 消息的 `reasoning_content`，支持向前/向后双向挂载
+- **🐛 修复字段兼容性错误导致任务中断**：
+  - 扩充 `CLIENT_ONLY_FIELDS` 剥离列表（`reasoning_effort`/`allowed_tools`/`tool_choice`/`thinking_config`/`metadata` 等 14 个字段）
+  - 新增 `isCompatibilityError` / 多语言 `extractUnexpectedKeyword` 检测，对 4xx/5xx 兼容性错误自动剥离字段并重试或故障转移
+- **🐛 修复启动端口占用崩溃**：
+  - `proxy.js` 监听 `error` 事件，`EADDRINUSE` 时输出清晰提示而非打印堆栈崩溃
+  - `start.sh` 启动前检测端口占用，`--stop` 可清理 PID 文件丢失/过期的泄漏进程
+
+### 2026-08-25
+
+- **🐛 修复 deepseek / OpenAI-only 模型报 `stop_sequences` 500 错误**：
+  - 现象：Claude Code 用 Anthropic 格式（`/v1/messages`）请求 `deepseek-v4-pro`（LiteLLM 网关）时报 `AsyncCompletions.create() got an unexpected keyword argument 'stop_sequences'`
+  - 根因：Claude Code 天然携带 Anthropic 专有字段 `stop_sequences`/`top_k`/`thinking`，代理原样转发给 LiteLLM，而 LiteLLM 的 Anthropic→OpenAI 转换不认这些字段
+  - 修复：当 Anthropic 格式请求路由到 **OpenAI-only 模型**（provider 显式声明在 `openai-models` 里）时，剥离 Anthropic 专有字段（`stop_sequences`/`top_k`/`thinking`/`thinking_budget`），保留 `max_tokens`/`messages` 等可正常转换的字段
 
 ### 2026-07-25
 

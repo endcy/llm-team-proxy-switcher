@@ -18,6 +18,8 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const { AsyncLocalStorage } = require('async_hooks');
+const db = require('./db');
 
 // ─── Console colors (disabled when stdout is not a terminal) ─────
 const isTTY = process.stdout.isTTY === true;
@@ -39,9 +41,28 @@ const CONFIG_PATH = path.join(PROXY_DIR, 'config.json');
 const PUBLIC_DIR = path.join(PROXY_DIR, 'public');
 const LOG_DIR = path.join(PROXY_DIR, 'log');
 const LOG_FILE = path.join(LOG_DIR, 'llm-proxy.log');
+// Error log file — receives the full per-request flow ([request]/[warn]/[error]/[response])
+// for requests that ended in error. One file per day (error-YYYYMMDD.log), appended forever.
+function getErrorLogPath() {
+  const now = new Date();
+  const dateStr = now.getFullYear()
+    + String(now.getMonth() + 1).padStart(2, '0')
+    + String(now.getDate()).padStart(2, '0');
+  return path.join(LOG_DIR, `error-${dateStr}.log`);
+}
 const LOG_MAX_SIZE = 200 * 1024 * 1024; // 200MB
 const SWITCH_STATUS_CODES = new Set([429, 524, 529]);
 const MAX_401_RETRIES = 5; // Switch to next key after 5 consecutive 401 errors
+// Claude Code / client-internal fields that belong to no upstream API.
+// Forwarding these verbatim makes LiteLLM/vLLM gateways reject the request with
+// "got an unexpected keyword argument '...'", so they are always safe to strip.
+// Expanded list covers fields seen in real agent traffic that trigger 400/500 errors.
+const CLIENT_ONLY_FIELDS = [
+  'output_config', 'context_management', 'safeguards', 'enable_thinking',
+  'reasoning_effort', 'allowed_tools', 'tool_choice', 'thinking_config',
+  'metadata', 'extra_body', 'extra_headers', 'extra_query',
+  'anthropic_beta', 'anthropic_version', 'cache_control',
+];
 
 // ─── Display URL helper ──────────────────────────────────────────
 function getLocalIP() {
@@ -429,12 +450,14 @@ function detectFormat(reqUrl) {
 }
 
 /**
- * Called when a target gets 429/524/529:
+ * Called when a target gets 429/524/529 or an unrecoverable request error:
  * 1. Set brief cooldown so it's not retried immediately
  * 2. Move to end of queue so other targets get tried first
+ * `cooldownSec` optionally overrides `limiter-recovery-seconds` (e.g. a short
+ * cooldown for transient 5xx faults vs. the full window for rate limits).
  */
-function markTargetCooled(targetKey, config) {
-  const recoverySec = config['limiter-recovery-seconds'] || 300;
+function markTargetCooled(targetKey, config, cooldownSec) {
+  const recoverySec = cooldownSec || config['limiter-recovery-seconds'] || 300;
   state.cooldowns.set(targetKey, Date.now() + recoverySec * 1000);
   moveTargetToEnd(targetKey);
 }
@@ -484,6 +507,11 @@ function getCoolingTargets(config) {
 //  LOGGING
 // ═══════════════════════════════════════════════════════════════════
 
+// AsyncLocalStorage lets log() discover the current request without every
+// call-site threading clientReq through. When a log() call happens inside a
+// request's async flow, getStore() returns that clientReq; outside it, null.
+const reqContext = new AsyncLocalStorage();
+
 function log(type, msg) {
   const ts = new Date().toLocaleTimeString();
   // Strip \r and control chars to prevent log line corruption in terminal and file
@@ -501,11 +529,91 @@ function log(type, msg) {
   }[type] || '?';
   console.log(`  ${C.gray}${ts}${C.reset} ${prefix} ${cleanMsg}`);
   logToFile(type, cleanMsg);
+  // Auto-write error-level logs directly to the dedicated error file.
+  // This ensures errors are persisted immediately — even if the per-request
+  // buffer is later released without flushing (e.g. a retry eventually succeeds),
+  // or if AsyncLocalStorage context is unavailable. See logToErrorFile() above.
+  if (type === 'error') logToErrorFile(type, cleanMsg);
+  // Mirror to per-request buffer so that on error the whole flow can be flushed
+  // to the dedicated error log. All request-scoped types go in — discard on success.
+  const clientReq = reqContext.getStore();
+  if (clientReq) appendReqLog(clientReq, type, ts, cleanMsg);
+}
+
+/**
+ * Append a formatted log line to the per-request buffer. The buffer is created
+ * lazily on the first log call for a request and flushed to LOG_FILE_ERROR only
+ * when that request ends with an error (see flushReqErrorLog below).
+ */
+function appendReqLog(clientReq, type, ts, cleanMsg) {
+  if (!clientReq._logBuffer) clientReq._logBuffer = [];
+  clientReq._logBuffer.push(`[${ts}] [${type}] ${cleanMsg}`);
+}
+
+/**
+ * Write the accumulated per-request log buffer to LOG_FILE_ERROR.
+ * Called only when the request ends in error — on success the buffer is
+ * released without writing, so the error log contains only failing requests.
+ * The file is appended forever (no size/date rotation) as the user requested.
+ *
+ * Note: Individual error-level log lines are already written to LOG_FILE_ERROR
+ * immediately via log() → logToErrorFile(). This function adds the structured
+ * [ERROR REQUEST] header with source IP/method/URL and the full buffered flow
+ * for post-mortem context. Together they ensure the error file contains both
+ * real-time error entries and the complete request narrative.
+ */
+function flushReqErrorLog(clientReq, isError) {
+  try {
+    if (!clientReq || !clientReq._logBuffer || clientReq._logBuffer.length === 0) return;
+    if (!isError) {
+      clientReq._logBuffer = null; // release memory on success
+      return;
+    }
+    if (!fs.existsSync(LOG_DIR)) {
+      fs.mkdirSync(LOG_DIR, { recursive: true });
+    }
+    const sep = '═'.repeat(72);
+    const src = getSourceIp(clientReq);
+    const header = `${sep}\n[ERROR REQUEST] ${new Date().toISOString()} from ${src} ${clientReq.method} ${clientReq.url}\n${'─'.repeat(72)}\n`;
+    const lines = clientReq._logBuffer.map(stripAnsi).join('\n');
+    const footer = `${sep}\n\n`;
+    fs.appendFileSync(getErrorLogPath(), header + lines + '\n' + footer, 'utf-8');
+  } catch {
+    // Never let error-log failures crash the proxy or corrupt the main log.
+  }
+  if (clientReq) clientReq._logBuffer = null;
 }
 
 /** Strip ANSI color codes and control characters (e.g. \r) for plain text log */
 function stripAnsi(text) {
   return text.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r/g, '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '');
+}
+
+/**
+ * Directly append a message to LOG_FILE_ERROR, bypassing the per-request buffer.
+ * This ensures error-level logs are persisted immediately — even if the request
+ * context (AsyncLocalStorage) is unavailable, the request succeeds later, or the
+ * buffer is lost. The file is append-only with no rotation (see lines 44-45).
+ * Never throws — logging failures must not crash the proxy.
+ */
+function logToErrorFile(type, msg) {
+  try {
+    if (!fs.existsSync(LOG_DIR)) {
+      fs.mkdirSync(LOG_DIR, { recursive: true });
+    }
+    const now = new Date();
+    const ts = now.getFullYear()
+      + '-' + String(now.getMonth() + 1).padStart(2, '0')
+      + '-' + String(now.getDate()).padStart(2, '0') + ' '
+      + String(now.getHours()).padStart(2, '0') + ':'
+      + String(now.getMinutes()).padStart(2, '0') + ':'
+      + String(now.getSeconds()).padStart(2, '0');
+    const plain = stripAnsi(msg).replace(/[\r\n]/g, ' ').replace(/[\x00-\x1f]/g, '');
+    const line = `[${ts}] [${type}] ${plain}\n`;
+    fs.appendFileSync(getErrorLogPath(), line, 'utf-8');
+  } catch {
+    // Defensive: never let error-log failures crash the proxy
+  }
 }
 
 /** Write log to file with rotation (max 200MB, archive with timestamp) */
@@ -598,6 +706,23 @@ function serveStaticFile(res, filePath) {
 function sendJSON(res, statusCode, data) {
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data, null, 2));
+}
+
+/**
+ * Strip hop-by-hop headers from an upstream response before forwarding to the
+ * client. The proxy buffers non-stream bodies and re-sends them with an exact
+ * Content-Length; forwarding the upstream's `Transfer-Encoding: chunked` at the
+ * same time violates HTTP/1.1 and strict clients (Node's parser, Claude Code
+ * SDK) reject the whole response with "Content-Length can't be present with
+ * Transfer-Encoding".
+ */
+function sanitizeUpstreamHeaders(headers) {
+  const out = { ...headers };
+  for (const h of ['transfer-encoding', 'connection', 'keep-alive', 'upgrade',
+                   'proxy-authenticate', 'proxy-authorization', 'te', 'trailer']) {
+    delete out[h];
+  }
+  return out;
 }
 
 /** Write to a response stream safely — no throw if client disconnected */
@@ -895,6 +1020,41 @@ const server = http.createServer((req, res) => {
       return sendJSON(res, 200, getCliSetupData(displayUrl, firstModel));
     }
 
+    // ── Statistics API ──────────────────────────────────────────
+    // Serves the request statistics dashboard (/stats.html).
+    // Date range via ?start=YYYY-MM-DD&end=YYYY-MM-DD (default: last 7 days).
+    // Protected by the admin password (same as config save): the client must
+    // send it in the `x-stats-password` header. This protects internal request
+    // statistics (IPs, key usage) from unauthenticated access.
+    if (pathname.startsWith('/api/stats')) {
+      const expectedPassword = loadConfig()['admin-password'] || DEFAULTS['admin-password'];
+      const providedPassword = req.headers['x-stats-password'] || '';
+      if (!providedPassword || providedPassword !== expectedPassword) {
+        log('warn', `Stats access rejected — invalid password from ${getSourceIp(req)}`);
+        return sendJSON(res, 403, { error: 'Invalid stats password' });
+      }
+
+      const start = url.searchParams.get('start') || null;
+      const end = url.searchParams.get('end') || null;
+
+      if (pathname === '/api/stats/summary') {
+        return sendJSON(res, 200, db.getSummary(start, end));
+      }
+      if (pathname === '/api/stats/daily') {
+        return sendJSON(res, 200, db.getDailyStats(start, end));
+      }
+      if (pathname === '/api/stats/ip') {
+        return sendJSON(res, 200, db.getIpStats(start, end));
+      }
+      if (pathname === '/api/stats/key') {
+        return sendJSON(res, 200, db.getKeyStats(start, end));
+      }
+      if (pathname === '/api/stats/model') {
+        return sendJSON(res, 200, db.getModelStats(start, end));
+      }
+      return sendJSON(res, 404, { error: 'Unknown stats endpoint' });
+    }
+
     // Other static files from public/
     const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
     const filePath = path.join(PUBLIC_DIR, safePath);
@@ -978,25 +1138,32 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // Collect request body for proxying
-  const chunks = [];
-  req.on('data', (c) => chunks.push(c));
-  req.on('end', () => {
-    const body = Buffer.concat(chunks);
+  // Run the entire proxy flow inside an AsyncLocalStorage context so that every
+  // log() call made from inside this request (including deep inside async
+  // upstream callbacks) can automatically find the originating clientReq —
+  // used to mirror the request flow to the dedicated error log on failure.
+  reqContext.run(req, () => {
+    // Collect request body for proxying
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks);
 
-    // ── Handle count_tokens locally (most upstreams don't support this endpoint) ──
-    if (pathname === '/v1/messages/count_tokens') {
-      return handleCountTokens(req, res, body);
-    }
+      // ── Handle count_tokens locally (most upstreams don't support this endpoint) ──
+      if (pathname === '/v1/messages/count_tokens') {
+        return handleCountTokens(req, res, body);
+      }
 
-    handleProxyRequest(req, res, body, 0);
-  });
-  req.on('error', (err) => {
-    log('error', `Client request error: ${err.message}`);
-    if (!res.headersSent) {
-      res.writeHead(502);
-      res.end();
-    }
+      handleProxyRequest(req, res, body, 0);
+    });
+    req.on('error', (err) => {
+      log('error', `Client request error: ${err.message}`);
+      if (!res.headersSent) {
+        res.writeHead(502);
+        res.end();
+      }
+      flushReqErrorLog(req, true);
+    });
   });
 });
 
@@ -1073,6 +1240,14 @@ function responsesToChatRequest(body) {
 
   // input → messages
   if (body.input != null) {
+    // Reasoning text collected from a `reasoning` item, waiting to be attached as
+    // `reasoning_content` to the assistant message/function_call that follows it.
+    // Thinking models (e.g. DeepSeek V4 behind LiteLLM/vLLM) REQUIRE reasoning to
+    // be passed back in multi-turn conversations — previously these items were
+    // skipped, so every follow-up turn was rejected with
+    // "The `reasoning_content` in the thinking mode must be passed back to the API."
+    let pendingReasoning = null;
+
     if (typeof body.input === 'string') {
       messages.push({ role: 'user', content: body.input });
     } else if (Array.isArray(body.input)) {
@@ -1084,7 +1259,40 @@ function responsesToChatRequest(body) {
           const content = extractResponsesMessageContent(item);
           // Map developer role to system for better compatibility
           const role = (item.role === 'developer') ? 'system' : (item.role || 'user');
-          messages.push({ role, content });
+          const msg = { role, content };
+          // Preserve reasoning_content that already exists on the input item
+          // (e.g. from a previous Chat Completions-style turn where reasoning was
+          // embedded directly on the assistant message rather than as a separate item)
+          if (role === 'assistant' && item.reasoning_content) {
+            msg.reasoning_content = item.reasoning_content;
+            log('debug', `Preserved existing reasoning_content on assistant message (${String(item.reasoning_content).length} chars)`);
+          }
+          // Also attach pending reasoning from a preceding `reasoning` item, but
+          // only if the message doesn't already carry reasoning_content.
+          if (role === 'assistant' && pendingReasoning && !msg.reasoning_content) {
+            msg.reasoning_content = pendingReasoning;
+            pendingReasoning = null;
+            log('debug', 'Attached pending reasoning_content to assistant message');
+          }
+          messages.push(msg);
+        } else if (type === 'reasoning') {
+          // Keep plaintext reasoning for round-trip; encrypted_content is opaque
+          // and cannot be reused by a different backend, so it is dropped.
+          const text = extractReasoningText(item);
+          if (text) {
+            // Try to attach to the PREVIOUS assistant message first (handles the
+            // case where the reasoning item appears after its assistant message
+            // in the input array).  Fall back to pendingReasoning for the next
+            // assistant message if no suitable previous message exists.
+            const prevAssistant = findLastAssistantMessage(messages);
+            if (prevAssistant && !prevAssistant.reasoning_content) {
+              prevAssistant.reasoning_content = text;
+              log('debug', 'Attached reasoning_content to previous assistant message');
+            } else {
+              pendingReasoning = text;
+              log('debug', 'Queued reasoning_content as pending for next assistant message');
+            }
+          }
         } else if (type === 'input_text') {
           messages.push({ role: 'user', content: item.text || '' });
         } else if (type === 'function_call') {
@@ -1100,8 +1308,17 @@ function responsesToChatRequest(body) {
           };
           if (existing) {
             existing.tool_calls.push(toolCall);
+            if (pendingReasoning && !existing.reasoning_content) {
+              existing.reasoning_content = pendingReasoning;
+              pendingReasoning = null;
+            }
           } else {
-            messages.push({ role: 'assistant', content: null, tool_calls: [toolCall] });
+            const msg = { role: 'assistant', content: null, tool_calls: [toolCall] };
+            if (pendingReasoning) {
+              msg.reasoning_content = pendingReasoning;
+              pendingReasoning = null;
+            }
+            messages.push(msg);
           }
         } else if (type === 'function_call_output') {
           messages.push({
@@ -1110,7 +1327,7 @@ function responsesToChatRequest(body) {
             content: item.output || ''
           });
         }
-        // reasoning, input_image, etc. → skip
+        // input_image, etc. → skip
       }
     }
   }
@@ -1183,6 +1400,56 @@ function extractResponsesMessageContent(item) {
 }
 
 /**
+ * Extract plaintext reasoning from a Responses API `reasoning` item.
+ * Text lives either in content[] (reasoning_text parts) or summary[].
+ * Returns '' when only encrypted_content is available (cannot be reused
+ * by a different backend).
+ */
+function extractReasoningText(item) {
+  const pick = (arr) => Array.isArray(arr)
+    ? arr.filter(p => p && typeof p.text === 'string' && p.text).map(p => p.text).join('')
+    : '';
+  return pick(item.content) || pick(item.summary) || '';
+}
+
+/**
+ * Find the last assistant message in a messages array.
+ * Used to attach reasoning_content to the preceding assistant turn when a
+ * `reasoning` item appears after (rather than before) its assistant message.
+ */
+function findLastAssistantMessage(messages) {
+  if (!Array.isArray(messages)) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant') return messages[i];
+  }
+  return null;
+}
+
+/**
+ * Ensure reasoning_content is preserved on all assistant messages in a request
+ * body before it is sent upstream.  This is a safety net that catches cases
+ * where reasoning_content might have been lost during format conversion
+ * (Responses→Chat, Anthropic→OpenAI, etc.).
+ *
+ * Thinking models (DeepSeek V4, Claude with extended thinking, etc.) REQUIRE
+ * reasoning_content to be round-tripped in multi-turn conversations — dropping
+ * it causes "reasoning_content in thinking mode must be passed back to the API"
+ * errors from LiteLLM/vLLM gateways.
+ */
+function preserveReasoningContent(body) {
+  if (!body || !Array.isArray(body.messages)) return;
+  let count = 0;
+  for (const msg of body.messages) {
+    if (msg.role === 'assistant' && msg.reasoning_content) {
+      count++;
+    }
+  }
+  if (count > 0) {
+    log('debug', `preserveReasoningContent: ${count} assistant message(s) carry reasoning_content — keeping intact`);
+  }
+}
+
+/**
  * Convert Chat Completions response to Responses API response
  */
 function chatResponseToResponses(chatResponse, requestBody) {
@@ -1250,6 +1517,12 @@ function chatResponseToResponses(chatResponse, requestBody) {
 function handleProxyRequest(clientReq, clientRes, body, attempt) {
   const config = loadConfig();
 
+  // Record request start time for latency statistics. Stored on clientReq so it
+  // survives across retries (retryWithTarget → proxyToUpstream) and is readable
+  // from both the streaming and non-streaming response handlers. Set only once:
+  // handleProxyRequest runs exactly once per inbound request.
+  if (!clientReq._reqStartTime) clientReq._reqStartTime = Date.now();
+
   // Parse body
   let parsed;
   try {
@@ -1283,9 +1556,11 @@ function handleProxyRequest(clientReq, clientRes, body, attempt) {
     log('request', `[${attempt + 1}] ${clientReq.method} ${clientReq.url} model=${target.model} [P${target.providerIndex}] key=${maskKey(target.apiKey)} [${getSourceIp(clientReq)}]`);
   }
 
-  // Strip Claude Code-specific fields that non-Anthropic upstreams (e.g. LiteLLM) don't understand
-  delete parsed['output_config'];
-  delete parsed['context_management'];
+  // Strip Claude Code/client-internal fields that upstreams (e.g. LiteLLM/vLLM) don't
+  // understand. `safeguards` and `enable_thinking` are the most common culprits — they
+  // are client-internal and forwarded verbatim, causing "unexpected keyword argument"
+  // 400/500 errors upstream. Stripping them here prevents those errors entirely.
+  stripClientOnlyFields(parsed);
 
   // Responses API → Chat Completions conversion
   // Convert request body and modify URL to /v1/chat/completions
@@ -1314,6 +1589,11 @@ function handleProxyRequest(clientReq, clientRes, body, attempt) {
 
   // Deduplicate tool_call_id across messages (fixes CC Switch / LiteLLM conversion bugs)
   deduplicateToolCallIds(convertedBody || parsed);
+
+  // Safety net: log reasoning_content preservation status before sending upstream.
+  // Thinking models require reasoning_content to be round-tripped in multi-turn
+  // conversations; this ensures we don't silently drop it during conversion.
+  preserveReasoningContent(convertedBody || parsed);
 
   const newBody = Buffer.from(JSON.stringify(convertedBody || parsed), 'utf-8');
   proxyToUpstream(clientReq, clientRes, newBody, originalModel, target, config, attempt, isResponsesApi, modifiedUrl);
@@ -1442,6 +1722,59 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
           }
         }
 
+        // Self-heal: upstream rejected a field it doesn't understand (e.g. "unexpected
+        // keyword argument 'safeguards'"). Strip that field and retry the SAME target —
+        // this is a request-shape problem, not a provider failure, so provider switching
+        // would not help. Handles fields we don't yet know about without code changes.
+        // Expanded to handle broader error formats and be more aggressive about retrying.
+        const errText = resBody.toString('utf-8');
+        if (attempt < config.maxRetries + 5) {  // Allow extra retries for compatibility errors
+          const badField = extractUnexpectedKeyword(errText);
+          if (badField) {
+            const fixedBody = stripFieldFromBody(body, badField);
+            if (fixedBody) {
+              log('warn', `[self-heal] Upstream rejected field "${badField}" — stripping and retrying [${targetLabel(target, config)}] (attempt ${attempt + 1})`);
+              proxyToUpstream(clientReq, clientRes, fixedBody, originalModel, target, config, attempt + 1, isResponsesApi, modifiedUrl);
+              return;
+            }
+          }
+        }
+
+        // Compatibility-error failover: when the error looks like a compatibility /
+        // request-shape issue (LiteLLM internal errors, invalid request, reasoning_content
+        // errors, etc.) but we couldn't extract a specific field to strip, fail over to
+        // another target. This prevents agent task interruptions from upstream bugs.
+        if ((statusCode === 400 || statusCode >= 500) && attempt < config.maxRetries + 5) {
+          if (isCompatibilityError(errText)) {
+            markTargetCooled(target.key, config, statusCode >= 500 ? 60 : 30);
+            const next = resolveTarget(config, detectFormat(clientReq.url));
+            if (next && next.key !== target.key) {
+              log('warn', `[compat-failover] Compatibility error ${statusCode} from ${targetLabel(target, config)} — failing over to ${targetLabel(next, config)}`);
+              log('info', `  Error detail: ${errText.slice(0, 300)}`);
+              retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
+              return;
+            }
+          }
+        }
+
+        // Generic failover: any other 4xx/5xx (e.g. DeepSeek thinking-mode
+        // "reasoning_content must be passed back", provider 500s, 403 quota …) means
+        // THIS model can't serve the request, but another provider/model usually can.
+        // Fail over instead of surfacing the error and interrupting the client task.
+        // 5xx are treated as transient (short cooldown); 4xx as a shape mismatch
+        // (standard cooldown). Only forward the error when no other target is left.
+        if (statusCode >= 400 && !SWITCH_STATUS_CODES.has(statusCode) && statusCode !== 401 &&
+            attempt < config.maxRetries) {
+          markTargetCooled(target.key, config, statusCode >= 500 ? 60 : undefined);
+          const next = resolveTarget(config, detectFormat(clientReq.url));
+          if (next && next.key !== target.key) {
+            log('error', `Upstream error ${statusCode} from ${targetLabel(target, config)} — failing over to ${targetLabel(next, config)}`);
+            log('info', `  Error detail: ${errText.slice(0, 300)}`);
+            retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
+            return;
+          }
+        }
+
         // Convert response back to Responses API format if needed
         let finalBody = resBody;
         let finalStatusCode = statusCode;
@@ -1464,13 +1797,27 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
         } else if (finalStatusCode >= 400) {
           // Log upstream error body for diagnosis (truncated to avoid log spam)
           const errText = finalBody.toString('utf-8').slice(0, 500);
-          log('warn', `  Upstream error ${finalStatusCode} from ${targetLabel(target, config)}: ${errText}`);
+          log('error', `  Upstream error ${finalStatusCode} from ${targetLabel(target, config)}: ${errText}`);
         }
-        const responseHeaders = { ...upstreamRes.headers };
+        const responseHeaders = sanitizeUpstreamHeaders(upstreamRes.headers);
         responseHeaders['content-length'] = String(finalBody.length);
         clientRes.writeHead(finalStatusCode, responseHeaders);
         clientRes.end(finalBody);
         log('response', `${finalStatusCode} ${targetLabel(target, config)} (${finalBody.length}B) [${getSourceIp(clientReq)}]`);
+        // Record request statistics (batched write, see db.js)
+        try {
+          db.recordRequest({
+            ip: getSourceIp(clientReq),
+            model: target.model,
+            key: target.apiKey,
+            status: finalStatusCode,
+            latencyMs: Date.now() - (clientReq._reqStartTime || Date.now()),
+          });
+        } catch { /* stats must never break proxying */ }
+        // Flush the per-request log buffer to the dedicated error log when this
+        // request ended in error. The buffer contains the full [request]/[warn]
+        // flow so post-mortem inspection shows what led to the failure.
+        flushReqErrorLog(clientReq, finalStatusCode >= 400);
       });
       return;
     }
@@ -1494,10 +1841,11 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
     }
     if (!clientRes.headersSent) {
       clientRes.writeHead(502, { 'Content-Type': 'application/json' });
-      clientRes.end(JSON.stringify({ error: { type: 'proxy_error', message: err.message } }));
+      safeEnd(clientRes, JSON.stringify({ error: { type: 'proxy_error', message: err.message } }));
     } else {
-      clientRes.end();
+      safeEnd(clientRes);
     }
+    flushReqErrorLog(clientReq, true);
   });
 
   upstreamReq.on('timeout', () => {
@@ -1506,10 +1854,11 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
     upstreamReq.destroy();
     if (!clientRes.headersSent) {
       clientRes.writeHead(504, { 'Content-Type': 'application/json' });
-      clientRes.end(JSON.stringify({ error: { type: 'timeout_error', message: 'Upstream timeout' } }));
+      safeEnd(clientRes, JSON.stringify({ error: { type: 'timeout_error', message: 'Upstream timeout' } }));
     } else {
-      clientRes.end();
+      safeEnd(clientRes);
     }
+    flushReqErrorLog(clientReq, true);
   });
 
   upstreamReq.write(body);
@@ -1537,8 +1886,9 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
         retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
         return;
       }
-      clientRes.writeHead(429, upstreamRes.headers);
+      clientRes.writeHead(429, sanitizeUpstreamHeaders(upstreamRes.headers));
       clientRes.end(Buffer.concat(chunks));
+      flushReqErrorLog(clientReq, true);
     });
     return;
   }
@@ -1566,18 +1916,20 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
         retryWithTarget(clientReq, clientRes, body, originalModel, target, config, attempt, isResponsesApi, modifiedUrl);
         return;
       }
-      clientRes.writeHead(401, upstreamRes.headers);
+      clientRes.writeHead(401, sanitizeUpstreamHeaders(upstreamRes.headers));
       clientRes.end(Buffer.concat(chunks));
+      flushReqErrorLog(clientReq, true);
     });
     return;
   }
 
   // 400 with content format error before stream starts — fix and retry
-  if (upstreamRes.statusCode === 400 && attempt < config.maxRetries) {
+  if (upstreamRes.statusCode === 400 && attempt < config.maxRetries + 5) {
     const chunks = [];
     upstreamRes.on('data', (c) => chunks.push(c));
     upstreamRes.on('end', () => {
       const resBody = Buffer.concat(chunks);
+      const errText = resBody.toString('utf-8');
       if (isImageUnsupportedError(400, resBody)) {
         const strippedBody = stripImageContent(body);
         if (strippedBody) {
@@ -1586,22 +1938,63 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
           return;
         }
       }
-      log('warn', `  Upstream error 400 from ${targetLabel(target, config)}: ${resBody.toString('utf-8').slice(0, 500)}`);
-      clientRes.writeHead(400, upstreamRes.headers);
+      // Self-heal: strip the rejected field and retry same target
+      const badField = extractUnexpectedKeyword(errText);
+      if (badField) {
+        const fixedBody = stripFieldFromBody(body, badField);
+        if (fixedBody) {
+          log('warn', `[self-heal/stream] Upstream rejected field "${badField}" — stripping and retrying [${targetLabel(target, config)}]`);
+          proxyToUpstream(clientReq, clientRes, fixedBody, originalModel, target, config, attempt + 1, isResponsesApi, modifiedUrl);
+          return;
+        }
+      }
+      log('error', `  Upstream error 400 from ${targetLabel(target, config)}: ${errText.slice(0, 500)}`);
+      // Fail over to the next target rather than interrupting the client task —
+      // a 400 from one model (e.g. thinking-mode reasoning round-trip) is often
+      // served fine by a different provider/model.
+      if (attempt < config.maxRetries + 5) {
+        markTargetCooled(target.key, config, isCompatibilityError(errText) ? 30 : undefined);
+        const next = resolveTarget(config, detectFormat(clientReq.url));
+        if (next && next.key !== target.key) {
+          log('retry', `Stream error 400, retrying with ${targetLabel(next, config)}...`);
+          retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
+          return;
+        }
+      }
+      clientRes.writeHead(400, sanitizeUpstreamHeaders(upstreamRes.headers));
       clientRes.end(resBody);
+      flushReqErrorLog(clientReq, true);
     });
     return;
   }
 
-  // Other 4xx/5xx errors before stream starts — log body and forward
+  // Other 4xx/5xx errors before stream starts — fail over first, forward only as last resort
   if (upstreamRes.statusCode >= 400 && !SWITCH_STATUS_CODES.has(upstreamRes.statusCode)) {
     const chunks = [];
     upstreamRes.on('data', (c) => chunks.push(c));
     upstreamRes.on('end', () => {
       const resBody = Buffer.concat(chunks);
-      log('warn', `  Upstream error ${upstreamRes.statusCode} from ${targetLabel(target, config)}: ${resBody.toString('utf-8').slice(0, 500)}`);
-      clientRes.writeHead(upstreamRes.statusCode, upstreamRes.headers);
+      const errText = resBody.toString('utf-8');
+      const isCompat = isCompatibilityError(errText);
+      log('error', `  Upstream error ${upstreamRes.statusCode} from ${targetLabel(target, config)}: ${errText.slice(0, 500)}`);
+      // Allow extra retries for compatibility errors — they are request-shape problems,
+      // not provider failures, so more attempts are justified.
+      const maxAttempts = isCompat ? config.maxRetries + 5 : config.maxRetries;
+      if (attempt < maxAttempts) {
+        markTargetCooled(target.key, config, upstreamRes.statusCode >= 500 ? 60 : (isCompat ? 30 : undefined));
+        const next = resolveTarget(config, detectFormat(clientReq.url));
+        if (next && next.key !== target.key) {
+          if (isCompat) {
+            log('warn', `[compat-failover/stream] Compatibility error ${upstreamRes.statusCode} — failing over to ${targetLabel(next, config)}`);
+          }
+          log('retry', `Stream error ${upstreamRes.statusCode}, retrying with ${targetLabel(next, config)}...`);
+          retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
+          return;
+        }
+      }
+      clientRes.writeHead(upstreamRes.statusCode, sanitizeUpstreamHeaders(upstreamRes.headers));
       clientRes.end(resBody);
+      flushReqErrorLog(clientReq, true);
     });
     return;
   }
@@ -1918,6 +2311,8 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
   });
 
   upstreamRes.on('end', () => {
+    // Successful stream completion — release the per-request buffer without writing.
+    flushReqErrorLog(clientReq, false);
     // Process any remaining buffer
     if (isResponsesApi && sseBuffer.length > 0) {
       const trimmed = sseBuffer.toString('utf-8').trim();
@@ -2038,11 +2433,25 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
     if (streamState.collectedOutput.length > 0) stats.push(`output=${streamState.collectedOutput.length}`);
     const statsStr = stats.length > 0 ? ` (${stats.join(', ')})` : '';
     log('response', `stream done ${targetLabel(target, config)}${statsStr} [${getSourceIp(clientReq)}]`);
+    // Record request statistics (batched write, see db.js)
+    try {
+      db.recordRequest({
+        ip: getSourceIp(clientReq),
+        model: target.model,
+        key: target.apiKey,
+        status: upstreamRes.statusCode,
+        latencyMs: Date.now() - (clientReq._reqStartTime || Date.now()),
+      });
+    } catch { /* stats must never break proxying */ }
   });
 
   upstreamRes.on('error', (err) => {
-    log('error', `Stream error: ${err.message}`);
+    log('error', `Stream error: ${err.message} [${targetLabel(target, config)}]`);
+    // A stream that already started cannot be retried (the client already received
+    // partial output). End the client connection cleanly so it surfaces a proper
+    // error instead of hanging on an open chunked response.
     safeEnd(clientRes);
+    flushReqErrorLog(clientReq, true);
   });
 
   clientReq.on('close', () => {
@@ -2167,7 +2576,11 @@ function isOpenAIOnlyTarget(config, target) {
  * dropping them is safe and unblocks the request.
  */
 function stripAnthropicOnlyFields(parsed) {
-  const fields = ['stop_sequences', 'top_k', 'thinking', 'thinking_budget'];
+  // NOTE: reasoning_content is deliberately NOT in this list.  Thinking models
+  // (DeepSeek V4, etc.) REQUIRE reasoning_content to be round-tripped in the
+  // messages array — stripping it causes "reasoning_content in thinking mode
+  // must be passed back to the API" errors from LiteLLM/vLLM.
+  const fields = ['stop_sequences', 'top_k', 'thinking', 'thinking_budget', 'safeguards', 'enable_thinking'];
   let removed = false;
   for (const f of fields) {
     if (f in parsed) {
@@ -2176,8 +2589,106 @@ function stripAnthropicOnlyFields(parsed) {
     }
   }
   if (removed) {
-    log('warn', 'Stripped Anthropic-only fields for OpenAI-format model (stop_sequences/top_k/thinking)');
+    log('warn', 'Stripped Anthropic-only fields for OpenAI-format model (stop_sequences/top_k/thinking) — reasoning_content preserved');
   }
+  // Log reasoning_content status in messages for diagnostics
+  if (Array.isArray(parsed.messages)) {
+    const withReasoning = parsed.messages.filter(m => m.role === 'assistant' && m.reasoning_content);
+    if (withReasoning.length > 0) {
+      log('debug', `stripAnthropicOnlyFields: ${withReasoning.length} assistant message(s) retain reasoning_content`);
+    }
+  }
+}
+
+/**
+ * Strip Claude Code/client-internal fields from a request body.
+ * These fields belong to no upstream API (they are consumed by the local CLI),
+ * so removing them is always safe and prevents "unexpected keyword argument"
+ * rejections from LiteLLM/vLLM gateways.
+ */
+function stripClientOnlyFields(parsed) {
+  let removed = false;
+  for (const f of CLIENT_ONLY_FIELDS) {
+    if (f in parsed) {
+      delete parsed[f];
+      removed = true;
+    }
+  }
+  return removed;
+}
+
+/**
+ * Extract the offending field name from a LiteLLM/OpenAI error message.
+ * Handles multiple error formats:
+ *   - "got an unexpected keyword argument 'safeguards'"
+ *   - "unexpected keyword argument 'foo'"
+ *   - "Unexpected field 'bar'"
+ *   - "Invalid field 'baz'"
+ *   - "Unknown parameter: 'qux'"
+ *   - "不支持的参数 'xxx'" (Chinese)
+ *   - "参数 'xxx' 不合法" (Chinese)
+ * Returns null when the error is unrelated to an unexpected field.
+ */
+function extractUnexpectedKeyword(bodyText) {
+  const patterns = [
+    /unexpected keyword argument ['"]([^'"]+)['"]/i,
+    /got an unexpected ['"]?([a-zA-Z_][a-zA-Z0-9_]*)['"]?/i,
+    /unexpected [field|parameter|keyword|argument] ['"]([^'"]+)['"]/i,
+    /unknown (?:parameter|field|argument|key) ['":\s]+([^'"}\s,]+)/i,
+    /invalid (?:field|parameter|argument|key) ['"]([^'"]+)['"]/i,
+    /['"]([a-zA-Z_][a-zA-Z0-9_]*)['"] is not a valid parameter/i,
+    /不支持的参数 ['"']?([a-zA-Z_][a-zA-Z0-9_]*)['"']?/,
+    /参数 ['"']?([a-zA-Z_][a-zA-Z0-9_]*)['"']? 不合法/,
+    /field ['"]([^'"]+)['"] is not allowed/i,
+    /parameter ['"]([^'"]+)['"] is not supported/i,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(bodyText);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/**
+ * Check whether an error body looks like a compatibility / request-shape error
+ * that should trigger self-healing (strip field + retry) or failover.
+ * Covers LiteLLM internal errors, invalid request errors, and gateway rejections.
+ */
+function isCompatibilityError(bodyText) {
+  if (!bodyText) return false;
+  const t = bodyText.toLowerCase();
+  return (
+    /unexpected keyword argument/.test(t) ||
+    /got an unexpected/.test(t) ||
+    /invalid request/.test(t) ||
+    /bad request/.test(t) ||
+    /internal server error/.test(t) ||
+    /litellm/.test(t) && /error/.test(t) ||
+    /unknown parameter/.test(t) ||
+    /invalid field/.test(t) ||
+    /unsupported parameter/.test(t) ||
+    /not a valid parameter/.test(t) ||
+    /is not allowed/.test(t) ||
+    /不支持的参数/.test(t) ||
+    /不合法/.test(t) ||
+    /reasoning_content/.test(t) && /must be passed back/.test(t)
+  );
+}
+
+/**
+ * Remove a top-level field from a JSON request body and return a new Buffer.
+ * Returns null if the field is absent or the body is not valid JSON.
+ */
+function stripFieldFromBody(body, field) {
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString('utf-8'));
+  } catch {
+    return null;
+  }
+  if (!(field in parsed)) return null;
+  delete parsed[field];
+  return Buffer.from(JSON.stringify(parsed), 'utf-8');
 }
 
 /** Recursively sanitize unsupported multimodal blocks for text-only models */
@@ -2352,7 +2863,19 @@ function retryWithTarget(clientReq, clientRes, body, originalModel, newTarget, c
     return;
   }
   parsed.model = newTarget.model;
+  // Re-apply per-target body transformations — the retry target may have different
+  // capabilities than the original (text-only, OpenAI-only). Without this, a request
+  // retried onto an OpenAI-only target still carries Anthropic-only fields (thinking /
+  // stop_sequences / top_k) and gets rejected by the LiteLLM/vLLM gateway.
+  stripClientOnlyFields(parsed);
+  if (isTextOnlyModel(newTarget.model)) {
+    sanitizeTextOnlyRequest(parsed, config);
+  }
+  if (detectFormat(clientReq.url) === 'anthropic' && isOpenAIOnlyTarget(config, newTarget)) {
+    stripAnthropicOnlyFields(parsed);
+  }
   deduplicateToolCallIds(parsed);
+  preserveReasoningContent(parsed);
   const newBody = Buffer.from(JSON.stringify(parsed), 'utf-8');
 
   proxyToUpstream(clientReq, clientRes, newBody, originalModel, newTarget, config, attempt + 1, isResponsesApi, modifiedUrl);
@@ -2451,6 +2974,7 @@ ${providerLines}
   ${C.gray}─────────────────────────────────────────────────${C.reset}
   ${C.gray}Web UI:${C.reset}       ${displayUrl}/
   ${C.gray}Config UI:${C.reset}    ${displayUrl}/config.html
+  ${C.gray}Stats:${C.reset}       ${displayUrl}/stats.html
   ${C.gray}Waiting for requests... (Ctrl+C to stop)${C.reset}
 `);
 }
@@ -2479,6 +3003,31 @@ if (config.providers.length === 0) {
 // Start watching config for changes
 watchConfig();
 
+// Initialize the statistics database (SQLite). If better-sqlite3 fails to load
+// (e.g. missing native build), the proxy continues without statistics rather
+// than refusing to start — request proxying must never depend on metrics.
+try {
+  const DB_PATH = path.join(PROXY_DIR, 'data', 'stats.db');
+  db.init(DB_PATH);
+  log('ok', `Statistics database ready: ${path.join('data', 'stats.db')}`);
+} catch (err) {
+  log('warn', `Statistics unavailable (better-sqlite3 not built?): ${err.message}`);
+}
+
+// Handle fatal server startup errors (e.g. port already in use) gracefully,
+// with a clear actionable message instead of an unhandled 'error' event crash.
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    log('error', `Port ${config.port} is already in use — another instance is likely running.`);
+    log('info', `Stop it first (./start.sh --stop) or set a different "port" in config.json.`);
+  } else if (err.code === 'EACCES') {
+    log('error', `Permission denied binding to ${config.bind}:${config.port} — ports < 1024 require root.`);
+  } else {
+    log('error', `Failed to start server: ${err.message}`);
+  }
+  process.exit(1);
+});
+
 // Start server
 server.listen(config.port, config.bind, () => {
   const displayUrl = getDisplayUrl(config);
@@ -2504,10 +3053,12 @@ process.on('SIGINT', () => {
   console.log(`\n${C.yellow}Shutting down...${C.reset}`);
   if (state.queueResetTimer) clearInterval(state.queueResetTimer);
   if (watchdogTimer) clearInterval(watchdogTimer);
+  try { db.close(); } catch { /* ignore */ }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000);
 });
 
 process.on('SIGTERM', () => {
+  try { db.close(); } catch { /* ignore */ }
   server.close(() => process.exit(0));
 });

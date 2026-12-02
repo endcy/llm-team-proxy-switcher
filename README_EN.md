@@ -19,7 +19,7 @@ Simply run this proxy on a team server, point all members' CLI tools to it, and 
 | ❌ Each team member deploys their own proxy | ✅ One server deployment, shared by the whole team |
 | ❌ Different members use different Providers / Models | ✅ Each Provider has independent base-url, key, and model list |
 | ❌ Manual switching needed after rate limit recovery | ✅ Auto-recover to primary config after cooldown |
-| ❌ Requires extra dependencies or complex setup | ✅ Zero dependencies — just `node proxy.js` |
+| ❌ Requires extra dependencies or complex setup | ✅ Core proxy has zero dependencies — just `node proxy.js` (optional stats feature needs SQLite) |
 | ❌ Service restart needed after config changes | ✅ config.json hot-reload — save and it takes effect |
 
  Don't want to use CC Switch, now you have better choice!
@@ -42,7 +42,9 @@ Simply run this proxy on a team server, point all members' CLI tools to it, and 
 - **Web UI Management** — Built-in dashboard (live status) + config editor (JSON edit + validate + save) + CLI setup guide
 - **Auth Format Compatible** — Supports both `Authorization: Bearer` and `x-api-key`, auto-detected and replaced
 - **Streaming Support** — Full SSE streaming support, no impact on typing experience
-- **Zero Dependencies** — Pure Node.js built-in modules, no `npm install` needed
+- **Request Stats Dashboard** — Built-in SQLite stats: request/error counts by day / IP / key / model, visualized at `/stats.html`
+- **Error Log Archiving** — Errors auto-written to `log/error-YYYYMMDD.log` (per-day), easy post-mortem
+- **Zero-Dependency Core** — Proxying itself uses only Node.js built-ins; the optional stats feature needs `better-sqlite3` (auto-installed by `start.sh`)
 
 ## 🎯 Why This Tool?
 
@@ -52,14 +54,14 @@ Most LLM proxy tools on the market are built for **token-based billing** scenari
 
 That's exactly what this project does: **one JSON config + one JS file + one command** — and your whole team shares all members' Coding Plan quotas, with seamless auto-switching on 429 rate limit / 524 timeout / 529 overload / 401 auth failure.
 
-> 💡 **One-line advantage:** Zero dependencies, single file, deploy in seconds. No token billing, no user management — just Plan quota pooling and rate-limit switching. Solving the most painful problem with the least code.
+> 💡 **One-line advantage:** Zero-dependency core, single file, deploy in seconds. No token billing, no user management — just Plan quota pooling and rate-limit switching. Solving the most painful problem with the least code.
 
 How it compares to similar tools:
 
 | Aspect | General LLM Proxies | This Project |
 |--------|-------------------|--------------|
 | Focus | Token billing / general LLM gateway | **Coding Plan rate-limit switching** |
-| Dependencies | Database + framework + Docker | **Zero deps — just `node proxy.js`** |
+| Dependencies | Database + framework + Docker | **Zero-dep core — just `node proxy.js` (SQLite optional for stats)** |
 | Deploy time | Minutes, needs DB / admin setup | **Seconds — one JSON config** |
 | Team mgmt | Users / roles / tokens / billing | **Not needed — team just uses it** |
 | Learning curve | High (many concepts, thick docs) | **Minimal — 5 min to get started** |
@@ -148,9 +150,11 @@ nohup ./start.sh -d &        # Start in background, log to ./log/llm-proxy.log
 node proxy.js
 ```
 
-> **Auto log rotation:** Log files are automatically archived with a timestamp when exceeding 200MB (e.g. `llm-proxy-20260618-193000.log`), and a fresh log file is started.
+> **Auto dependency install:** `start.sh` auto-detects missing dependencies and runs `npm install` (installs `better-sqlite3` for the optional stats feature). If compilation fails it prints platform-specific guidance (Linux: `build-essential` + `python3`; Windows: Build Tools; macOS: Xcode CLT).
 
-The proxy loads all Provider configs, builds the rotation matrix, and starts the Web UI.
+> **Auto log rotation:** Log files are automatically archived with a timestamp when exceeding 200MB (e.g. `llm-proxy-20260618-193000.log`), and a fresh log file is started. Errors are additionally written to `log/error-YYYYMMDD.log` (per-day).
+
+The proxy loads all Provider configs, builds the rotation matrix, initializes the stats database (`data/stats.db`), and starts the Web UI (home `/`, config `/config.html`, stats `/stats.html`).
 
 ### Step 2: Configure Claude Code
 
@@ -441,6 +445,29 @@ curl http://127.0.0.1:9982/
 
 ---
 
+## Request Stats Dashboard
+
+The proxy includes a SQLite-backed request statistics system for tracking team usage.
+
+**URL:** `http://<proxy-ip>:9982/stats.html`
+
+**Dimensions:**
+- **Daily summary** — total / success / error requests / average latency
+- **By IP** — requests and errors per source IP
+- **By API key** — usage per key (masked)
+- **By model** — request distribution per model
+
+**Features:**
+- Visual dashboard (Chart.js): summary cards, daily trend chart, model pie chart, sortable tables
+- Date range filter (default: last 7 days, with a visible "range" badge)
+- 60-second auto-refresh
+- Data persisted to SQLite (`data/stats.db`), survives restarts
+- Batch writes (every 5s or 100 items), no impact on proxy throughput
+
+**🔒 Privacy protection:** The stats page shares the `admin-password` with config saving. First view requires the password; it's stored only in `sessionStorage` (cleared when the tab closes). Stats APIs (`/api/stats/*`) are password-protected too, preventing direct calls that bypass the frontend.
+
+> **Note:** The stats feature depends on `better-sqlite3`. If it's missing or fails to compile, the proxy degrades to a no-stats mode and keeps proxying normally (stats never block forwarding).
+
 ## Team Deployment
 
 Deploy the proxy on a single internal server for the whole team:
@@ -495,10 +522,11 @@ Team total = 3× single-key quota
 ## Security
 
 - Proxy defaults to `0.0.0.0` (LAN accessible). Change to `127.0.0.1` for local-only use
-- No request logging, no request body storage
+- No request body storage; logs record only metadata (source IP, status, model, latency)
 - API keys are injected at forwarding time only, never persisted
-- Startup banner and Web UI show only first 10 chars of keys
+- Startup banner and Web UI show only first 10 chars of keys (stats masks keys too)
 - Web UI config page can view full keys — **use on internal network only, never expose to public internet**
+- Stats page and `/api/stats/*` are protected by `admin-password`, keeping internal usage data private
 
 ---
 
@@ -526,6 +554,38 @@ Changes to `config.json` take effect immediately — no restart needed.
 
 
 ## Changelog
+
+### 2026-12-01
+
+- **📊 Added request stats dashboard**:
+  - SQLite (`better-sqlite3`) request statistics, persisted to `data/stats.db`
+  - Dimensions: daily summary, by IP, by API key (masked), by model
+  - Visual dashboard `/stats.html`: summary cards, daily trend chart, model pie chart, sortable tables
+  - Date range filter (default last 7 days), 60s auto-refresh
+  - Batch writes (every 5s or 100 items), no impact on proxy throughput
+  - `start.sh` auto-runs `npm install` on first launch
+- **🔒 Stats privacy protection**:
+  - Stats page and `/api/stats/*` APIs are protected by `admin-password` (shared with config save)
+  - Frontend password modal; password stored in `sessionStorage` (cleared on tab close), never persisted
+- **📝 Dedicated error log archiving**:
+  - Request errors (4xx/5xx/connection errors/timeouts) auto-written to `log/error-YYYYMMDD.log` (per-day)
+  - Full request flow recorded (request/warn/error/response) for post-mortem
+- **🐛 Fixed `reasoning_content` loss in multi-turn conversations**:
+  - Thinking models (DeepSeek V4, etc.) require `reasoning_content` round-trip in multi-turn conversations; it was being stripped, causing LiteLLM's `The reasoning_content in the thinking mode must be passed back`
+  - Now preserves `reasoning_content` on assistant messages, with bidirectional attachment
+- **🐛 Fixed field-compatibility errors interrupting tasks**:
+  - Expanded `CLIENT_ONLY_FIELDS` strip list (14 fields: `reasoning_effort`/`allowed_tools`/`tool_choice`/`thinking_config`/`metadata`, etc.)
+  - Added `isCompatibilityError` / multi-language `extractUnexpectedKeyword` detection; 4xx/5xx compatibility errors now auto-strip fields and retry or fail over
+- **🐛 Fixed startup port-in-use crash**:
+  - `proxy.js` listens for `error` events; `EADDRINUSE` prints a clear message instead of a stack-trace crash
+  - `start.sh` checks port usage before starting; `--stop` cleans up leaked processes with stale/missing PID files
+
+### 2026-08-25
+
+- **🐛 Fixed deepseek / OpenAI-only models failing with `stop_sequences` 500 error**:
+  - Symptom: Claude Code sending an Anthropic-format request (`/v1/messages`) to `deepseek-v4-pro` (behind LiteLLM) fails with `AsyncCompletions.create() got an unexpected keyword argument 'stop_sequences'`
+  - Root cause: Claude Code always sends Anthropic-specific fields (`stop_sequences`/`top_k`/`thinking`), which the proxy forwarded verbatim to LiteLLM, whose Anthropic→OpenAI translation doesn't accept them
+  - Fix: when an Anthropic-format request is routed to an **OpenAI-only model** (explicitly declared under `openai-models`), strip Anthropic-specific fields (`stop_sequences`/`top_k`/`thinking`/`thinking_budget`) while keeping translatable fields like `max_tokens`/`messages`
 
 ### 2026-07-25
 

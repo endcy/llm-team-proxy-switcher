@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>请求统计 - llm-team-proxy-switcher</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+:root{
+  --bg:#1a1a1a;--surface:#222;--card:#2a2a2a;
+  --border:#3a3a3a;--primary:#00d4ff;--primary-dim:#0099cc;
+  --green:#00ff88;--red:#ff4444;--yellow:#ffaa00;
+  --text:#e0e0e0;--dim:#999;--muted:#666;
+  --radius:10px;
+}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);line-height:1.6;min-height:100vh}
+a{color:var(--primary);text-decoration:none;transition:color .2s}
+a:hover{color:#33ddff}
+
+/* Header */
+.header{background:linear-gradient(135deg,#0f0f0f 0%,#1a1a1a 50%,#0f0f0f 100%);border-bottom:1px solid var(--border);padding:1.5rem 0}
+.header-inner{max-width:1200px;margin:0 auto;padding:0 1.5rem;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem}
+.logo{display:flex;align-items:center;gap:.75rem}
+.logo-icon{width:40px;height:40px;background:linear-gradient(135deg,var(--primary),#0088cc);border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:1.3rem;font-weight:700;color:#fff}
+.logo h1{font-size:1.3rem;font-weight:700;letter-spacing:-.02em}
+.logo span{color:var(--dim);font-size:.8rem;font-weight:400}
+.nav{display:flex;gap:.75rem;align-items:center}
+.nav a{padding:.5rem 1rem;border-radius:var(--radius);font-size:.9rem;color:var(--dim);transition:all .2s}
+.nav a:hover,.nav a.active{color:var(--text);background:var(--card)}
+
+/* Container */
+.container{max-width:1200px;margin:0 auto;padding:2rem 1.5rem}
+
+/* Controls */
+.controls{display:flex;align-items:center;gap:1rem;margin-bottom:1.5rem;flex-wrap:wrap}
+.controls label{color:var(--dim);font-size:.9rem}
+.controls input[type="date"]{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .75rem;font-size:.88rem;outline:none;font-family:inherit}
+.controls input[type="date"]:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(0,212,255,.15)}
+.range-hint{color:var(--primary);font-size:.82rem;font-weight:600;background:rgba(0,212,255,.1);border:1px solid rgba(0,212,255,.25);border-radius:999px;padding:.3rem .75rem;white-space:nowrap}
+
+/* Password modal (protects internal statistics) */
+.modal-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;z-index:1000;backdrop-filter:blur(3px)}
+.modal-overlay.show{display:flex}
+.modal-box{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:1.75rem;min-width:360px;max-width:92vw;box-shadow:0 10px 40px rgba(0,0,0,.6)}
+.modal-box h3{font-size:1.1rem;font-weight:700;margin-bottom:.4rem;color:var(--text);display:flex;align-items:center;gap:.5rem}
+.modal-box p{font-size:.84rem;color:var(--dim);margin-bottom:1.25rem}
+.modal-box input[type=password]{width:100%;padding:.6rem .85rem;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;font-size:.95rem;margin-bottom:1.1rem;outline:none;font-family:inherit}
+.modal-box input[type=password]:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(0,212,255,.2)}
+.modal-actions{display:flex;gap:.6rem;justify-content:flex-end}
+.modal-box .btn-secondary{background:var(--surface);color:var(--dim);border:1px solid var(--border)}
+.modal-box .btn-secondary:hover{color:var(--text);border-color:var(--dim)}
+.btn{padding:.5rem 1.25rem;border-radius:8px;font-size:.88rem;font-weight:600;border:none;cursor:pointer;transition:all .2s;display:inline-flex;align-items:center;gap:.4rem}
+.btn-primary{background:var(--primary);color:#000}
+.btn-primary:hover{background:#33ddff}
+.btn-secondary{background:var(--surface);color:var(--dim);border:1px solid var(--border)}
+.btn-secondary:hover{color:var(--text);border-color:var(--dim)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+
+/* Summary cards */
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem;margin-bottom:2rem}
+.stat-card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:1.25rem;transition:all .3s;position:relative;overflow:hidden}
+.stat-card::before{content:'';position:absolute;top:0;left:0;right:0;height:3px;background:var(--primary);opacity:0;transition:opacity .3s}
+.stat-card:hover{border-color:var(--primary);transform:translateY(-2px);box-shadow:0 8px 24px rgba(0,0,0,.4)}
+.stat-card:hover::before{opacity:1}
+.stat-card-label{color:var(--dim);font-size:.85rem;margin-bottom:.5rem;font-weight:500}
+.stat-card-value{font-size:2rem;font-weight:800;color:var(--text)}
+.stat-card.total .stat-card-value{color:var(--primary)}
+.stat-card.success .stat-card-value{color:var(--green)}
+.stat-card.error .stat-card-value{color:var(--red)}
+.stat-card.latency .stat-card-value{color:var(--yellow)}
+.stat-card-sub{color:var(--muted);font-size:.75rem;margin-top:.25rem}
+
+/* Chart sections */
+.chart-section{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:1.5rem;margin-bottom:1.5rem}
+.chart-title{font-size:1rem;font-weight:700;margin-bottom:1rem;color:var(--text);display:flex;align-items:center;gap:.5rem}
+.chart-title::before{content:'';display:inline-block;width:4px;height:18px;background:var(--primary);border-radius:2px}
+.chart-container{position:relative;height:300px}
+
+/* Tables */
+.table-wrap{overflow-x:auto;margin-bottom:1.5rem}
+.table-section{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:1.5rem}
+table{width:100%;border-collapse:collapse;font-size:.9rem}
+thead{background:var(--surface)}
+th{padding:.75rem 1rem;text-align:left;font-weight:600;color:var(--dim);border-bottom:1px solid var(--border);cursor:pointer;user-select:none;white-space:nowrap;transition:color .2s}
+th:hover{color:var(--primary)}
+th.sorted{color:var(--primary)}
+th .sort-icon{display:inline-block;margin-left:.25rem;font-size:.7rem;opacity:.5}
+th.sorted .sort-icon{opacity:1}
+td{padding:.75rem 1rem;border-bottom:1px solid var(--border);color:var(--text)}
+tbody tr{transition:background .2s}
+tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
+tbody tr:hover{background:rgba(0,212,255,.05)}
+
+/* Grid layout for charts */
+.charts-grid{display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;margin-bottom:1.5rem}
+@media(max-width:768px){
+  .charts-grid{grid-template-columns:1fr}
+}
+
+/* Loading */
+.loading{display:flex;align-items:center;justify-content:center;padding:3rem;color:var(--dim);font-size:.9rem}
+.loading::before{content:'';display:inline-block;width:16px;height:16px;border:2px solid var(--border);border-top-color:var(--primary);border-radius:50%;animation:spin .8s linear infinite;margin-right:.5rem}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* Error */
+.error-msg{background:rgba(255,68,68,.1);border:1px solid var(--red);border-radius:var(--radius);padding:1rem 1.5rem;color:var(--red);font-size:.9rem;margin-bottom:1rem}
+
+/* Toast */
+.toast{position:fixed;bottom:2rem;right:2rem;padding:.75rem 1.5rem;border-radius:var(--radius);font-size:.9rem;font-weight:600;transform:translateY(100px);opacity:0;transition:all .3s ease;z-index:999;display:flex;align-items:center;gap:.5rem}
+.toast.show{transform:translateY(0);opacity:1}
+.toast.success{background:var(--green);color:#000}
+.toast.error{background:var(--red);color:#fff}
+.toast.info{background:var(--primary);color:#000}
+
+/* Responsive */
+@media(max-width:600px){
+  .header-inner{flex-direction:column;align-items:flex-start}
+  .controls{flex-direction:column;align-items:flex-start}
+  .summary{grid-template-columns:repeat(2,1fr)}
+  .chart-container{height:250px}
+}
+
+/* Auto-refresh indicator */
+.refresh-indicator{color:var(--muted);font-size:.8rem;display:flex;align-items:center;gap:.4rem}
+.refresh-dot{width:6px;height:6px;border-radius:50%;background:var(--green);animation:pulse 2s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+</style>
+</head>
+<body>
+
+<header class="header">
+  <div class="header-inner">
+    <div class="logo">
+      <div class="logo-icon">L</div>
+      <div>
+        <h1>llm-team-proxy-switcher</h1>
+        <span>请求统计面板</span>
+      </div>
+    </div>
+    <nav class="nav">
+      <a href="/">Home</a>
+      <a href="/config.html">Config</a>
+      <a href="/stats.html" class="active">Stats</a>
+      <a href="https://github.com/endcy/llm-team-proxy-switcher" target="_blank">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+  <!-- Controls -->
+  <div class="controls">
+    <label for="startDate">开始日期:</label>
+    <input type="date" id="startDate">
+    <label for="endDate">结束日期:</label>
+    <input type="date" id="endDate">
+    <button class="btn btn-primary" onclick="loadAllData()">刷新</button>
+    <span class="range-hint" id="rangeHint"></span>
+    <div class="refresh-indicator">
+      <span class="refresh-dot"></span>
+      <span>自动刷新 (60s)</span>
+    </div>
+  </div>
+
+  <!-- Error message area -->
+  <div id="errorArea"></div>
+
+  <!-- Summary cards -->
+  <div class="summary" id="summaryCards">
+    <div class="stat-card total">
+      <div class="stat-card-label">总请求量</div>
+      <div class="stat-card-value" id="totalRequests">--</div>
+      <div class="stat-card-sub">Total Requests</div>
+    </div>
+    <div class="stat-card success">
+      <div class="stat-card-label">成功请求</div>
+      <div class="stat-card-value" id="successRequests">--</div>
+      <div class="stat-card-sub">Success</div>
+    </div>
+    <div class="stat-card error">
+      <div class="stat-card-label">失败请求</div>
+      <div class="stat-card-value" id="errorRequests">--</div>
+      <div class="stat-card-sub">Errors</div>
+    </div>
+    <div class="stat-card latency">
+      <div class="stat-card-label">平均延迟</div>
+      <div class="stat-card-value" id="avgLatency">--</div>
+      <div class="stat-card-sub">ms</div>
+    </div>
+  </div>
+
+  <!-- Daily trend chart -->
+  <div class="chart-section">
+    <div class="chart-title">每日请求趋势</div>
+    <div class="chart-container">
+      <canvas id="dailyChart"></canvas>
+    </div>
+    <div class="loading" id="dailyLoading" style="display:none">加载中...</div>
+  </div>
+
+  <!-- Charts grid: IP table and Model pie -->
+  <div class="charts-grid">
+    <!-- Model usage pie chart -->
+    <div class="chart-section">
+      <div class="chart-title">模型使用分布</div>
+      <div class="chart-container">
+        <canvas id="modelChart"></canvas>
+      </div>
+      <div class="loading" id="modelLoading" style="display:none">加载中...</div>
+    </div>
+
+    <!-- IP distribution table -->
+    <div class="table-section">
+      <div class="chart-title">IP 请求分布 (Top 20)</div>
+      <div class="table-wrap">
+        <table id="ipTable">
+          <thead>
+            <tr>
+              <th data-sort="ip" data-type="string">IP <span class="sort-icon"></span></th>
+              <th data-sort="requests" data-type="number">请求数 <span class="sort-icon"></span></th>
+              <th data-sort="errors" data-type="number">错误数 <span class="sort-icon"></span></th>
+              <th data-sort="avgLatency" data-type="number">平均延迟 <span class="sort-icon"></span></th>
+            </tr>
+          </thead>
+          <tbody id="ipTableBody">
+            <tr><td colspan="4" class="loading">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Key usage table -->
+  <div class="table-section">
+    <div class="chart-title">API Key 使用情况</div>
+    <div class="table-wrap">
+      <table id="keyTable">
+        <thead>
+          <tr>
+            <th data-sort="key" data-type="string">Key <span class="sort-icon"></span></th>
+            <th data-sort="requests" data-type="number">请求数 <span class="sort-icon"></span></th>
+            <th data-sort="errors" data-type="number">错误数 <span class="sort-icon"></span></th>
+            <th data-sort="errorRate" data-type="number">错误率 <span class="sort-icon"></span></th>
+          </tr>
+        </thead>
+        <tbody id="keyTableBody">
+          <tr><td colspan="4" class="loading">加载中...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<div class="modal-overlay" id="passwordModal">
+  <div class="modal-box">
+    <h3>🔒 查看统计需验证密码</h3>
+    <p>请求统计包含内部隐私信息（IP、Key 使用量）。请输入管理员密码后查看。</p>
+    <input type="password" id="statsPasswordInput" placeholder="管理员密码" autocomplete="off" />
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="cancelStatsAuth()">取消</button>
+      <button class="btn btn-primary" onclick="submitStatsAuth()">验证</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ── State ──────────────────────────────────────────────
+let dailyChart = null;
+let modelChart = null;
+let ipData = [];
+let keyData = [];
+let autoRefreshTimer = null;
+
+// Auth state: the admin password is kept in sessionStorage so it survives
+// auto-refresh within this tab but is forgotten when the tab closes. Never
+// written to localStorage, so it never persists across sessions.
+const AUTH_KEY = 'stats_password';
+let statsPassword = sessionStorage.getItem(AUTH_KEY) || '';
+
+// ── Init ───────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', () => {
+  // Default date range: last 7 days
+  const today = new Date();
+  const sevenDaysAgo = new Date(today);
+  sevenDaysAgo.setDate(today.getDate() - 6);
+
+  document.getElementById('endDate').value = formatDate(today);
+  document.getElementById('startDate').value = formatDate(sevenDaysAgo);
+
+  // Show the current range badge and keep it in sync on manual edits
+  updateRangeHint();
+  document.getElementById('startDate').addEventListener('change', updateRangeHint);
+  document.getElementById('endDate').addEventListener('change', updateRangeHint);
+
+  // Init charts
+  initDailyChart();
+  initModelChart();
+
+  // Setup table sorting
+  setupTableSorting();
+
+  // Auth gate: require the admin password before loading any statistics.
+  if (statsPassword) {
+    loadAllData();
+  } else {
+    openStatsAuthModal();
+  }
+
+  // Auto-refresh every 60 seconds (only fires meaningful fetches once authed)
+  autoRefreshTimer = setInterval(() => {
+    if (statsPassword) loadAllData();
+  }, 60000);
+});
+
+function formatDate(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function getDateRange() {
+  const start = document.getElementById('startDate').value;
+  const end = document.getElementById('endDate').value;
+  if (!start || !end) {
+    showToast('请选择日期范围', 'error');
+    return null;
+  }
+  return { start, end };
+}
+
+// Update the "统计范围" badge next to the date pickers.
+// Shows "最近 7 天" when the selection matches the default 7-day window,
+// otherwise "最近 N 天" (or "单日" for a 1-day range).
+function updateRangeHint() {
+  const start = document.getElementById('startDate').value;
+  const end = document.getElementById('endDate').value;
+  const el = document.getElementById('rangeHint');
+  if (!start || !end) { el.textContent = ''; return; }
+
+  const msPerDay = 86400000;
+  const days = Math.round((new Date(end) - new Date(start)) / msPerDay) + 1;
+
+  let label;
+  if (days <= 1) label = '统计范围：单日';
+  else if (days === 7) label = '统计范围：最近 7 天';
+  else label = `统计范围：最近 ${days} 天`;
+
+  el.textContent = label;
+}
+
+// ── Auth modal ─────────────────────────────────────────
+function openStatsAuthModal() {
+  const modal = document.getElementById('passwordModal');
+  modal.classList.add('show');
+  const input = document.getElementById('statsPasswordInput');
+  input.value = '';
+  setTimeout(() => input.focus(), 50);
+}
+
+function closeStatsAuthModal() {
+  document.getElementById('passwordModal').classList.remove('show');
+}
+
+function cancelStatsAuth() {
+  closeStatsAuthModal();
+  showToast('未验证密码，无法查看统计', 'error');
+}
+
+function submitStatsAuth() {
+  const password = document.getElementById('statsPasswordInput').value;
+  if (!password) {
+    showToast('请输入密码', 'error');
+    document.getElementById('statsPasswordInput').focus();
+    return;
+  }
+  statsPassword = password;
+  sessionStorage.setItem(AUTH_KEY, password);
+  closeStatsAuthModal();
+  loadAllData(); // Reload with the new password
+}
+
+document.getElementById('statsPasswordInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') submitStatsAuth();
+});
+
+document.getElementById('passwordModal').addEventListener('click', (e) => {
+  if (e.target.id === 'passwordModal') closeStatsAuthModal();
+});
+
+// ── API calls ──────────────────────────────────────────
+async function fetchJSON(url) {
+  const res = await fetch(url, {
+    headers: { 'x-stats-password': statsPassword },
+  });
+  if (res.status === 403) {
+    // Password missing/wrong — clear cache and prompt again.
+    statsPassword = '';
+    sessionStorage.removeItem(AUTH_KEY);
+    openStatsAuthModal();
+    throw new Error('需要验证密码');
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function loadAllData() {
+  const range = getDateRange();
+  if (!range) return;
+
+  clearError();
+  const qs = `start=${range.start}&end=${range.end}`;
+
+  try {
+    await Promise.all([
+      loadSummary(qs),
+      loadDaily(qs),
+      loadIP(qs),
+      loadKey(qs),
+      loadModel(qs),
+    ]);
+  } catch (err) {
+    showError('数据加载失败: ' + err.message);
+  }
+}
+
+async function loadSummary(qs) {
+  try {
+    const data = await fetchJSON(`/api/stats/summary?${qs}`);
+    document.getElementById('totalRequests').textContent = data.total ?? '--';
+    document.getElementById('successRequests').textContent = data.success ?? '--';
+    document.getElementById('errorRequests').textContent = data.error ?? '--';
+    document.getElementById('avgLatency').textContent = data.avgLatency != null ? Math.round(data.avgLatency) : '--';
+  } catch (err) {
+    document.getElementById('totalRequests').textContent = '--';
+    document.getElementById('successRequests').textContent = '--';
+    document.getElementById('errorRequests').textContent = '--';
+    document.getElementById('avgLatency').textContent = '--';
+  }
+}
+
+async function loadDaily(qs) {
+  const loading = document.getElementById('dailyLoading');
+  loading.style.display = 'flex';
+  try {
+    const data = await fetchJSON(`/api/stats/daily?${qs}`);
+    updateDailyChart(data);
+  } catch (err) {
+    // Chart stays empty
+  } finally {
+    loading.style.display = 'none';
+  }
+}
+
+async function loadIP(qs) {
+  try {
+    ipData = await fetchJSON(`/api/stats/ip?${qs}`);
+    renderIPTable(ipData);
+  } catch (err) {
+    document.getElementById('ipTableBody').innerHTML =
+      '<tr><td colspan="4" style="color:var(--red);text-align:center">加载失败</td></tr>';
+  }
+}
+
+async function loadKey(qs) {
+  try {
+    keyData = await fetchJSON(`/api/stats/key?${qs}`);
+    // Compute error rate for sorting
+    keyData.forEach(k => {
+      k.errorRate = k.requests > 0 ? (k.errors / k.requests * 100) : 0;
+    });
+    renderKeyTable(keyData);
+  } catch (err) {
+    document.getElementById('keyTableBody').innerHTML =
+      '<tr><td colspan="4" style="color:var(--red);text-align:center">加载失败</td></tr>';
+  }
+}
+
+async function loadModel(qs) {
+  const loading = document.getElementById('modelLoading');
+  loading.style.display = 'flex';
+  try {
+    const data = await fetchJSON(`/api/stats/model?${qs}`);
+    updateModelChart(data);
+  } catch (err) {
+    // Chart stays empty
+  } finally {
+    loading.style.display = 'none';
+  }
+}
+
+// ── Charts ─────────────────────────────────────────────
+function initDailyChart() {
+  const ctx = document.getElementById('dailyChart').getContext('2d');
+  dailyChart = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels: [],
+      datasets: [
+        {
+          label: '成功',
+          data: [],
+          borderColor: '#00ff88',
+          backgroundColor: 'rgba(0,255,136,.1)',
+          fill: true,
+          tension: .3,
+          pointRadius: 4,
+          pointHoverRadius: 6,
+        },
+        {
+          label: '错误',
+          data: [],
+          borderColor: '#ff4444',
+          backgroundColor: 'rgba(255,68,68,.1)',
+          fill: true,
+          tension: .3,
+          pointRadius: 4,
+          pointHoverRadius: 6,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { labels: { color: '#e0e0e0', usePointStyle: true, padding: 20 } },
+        tooltip: {
+          backgroundColor: '#2a2a2a',
+          titleColor: '#e0e0e0',
+          bodyColor: '#e0e0e0',
+          borderColor: '#3a3a3a',
+          borderWidth: 1,
+          padding: 12,
+        },
+      },
+      scales: {
+        x: { ticks: { color: '#999' }, grid: { color: 'rgba(255,255,255,.05)' } },
+        y: { ticks: { color: '#999' }, grid: { color: 'rgba(255,255,255,.05)' }, beginAtZero: true },
+      },
+    },
+  });
+}
+
+function updateDailyChart(data) {
+  if (!data || !data.length) {
+    dailyChart.data.labels = [];
+    dailyChart.data.datasets[0].data = [];
+    dailyChart.data.datasets[1].data = [];
+    dailyChart.update();
+    return;
+  }
+  dailyChart.data.labels = data.map(d => d.date);
+  dailyChart.data.datasets[0].data = data.map(d => d.success);
+  dailyChart.data.datasets[1].data = data.map(d => d.error);
+  dailyChart.update();
+}
+
+function initModelChart() {
+  const ctx = document.getElementById('modelChart').getContext('2d');
+  const colors = [
+    '#00d4ff','#00ff88','#ff4444','#ffaa00','#aa55ff',
+    '#ff6699','#00ccaa','#ff8800','#5588ff','#ff55aa',
+    '#44ddcc','#ddaa44','#7766ff','#ff7744','#44ff88',
+  ];
+  modelChart = new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels: [],
+      datasets: [{
+        data: [],
+        backgroundColor: colors,
+        borderColor: '#2a2a2a',
+        borderWidth: 2,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: {
+          position: 'right',
+          labels: { color: '#e0e0e0', usePointStyle: true, padding: 12, font: { size: 12 } },
+        },
+        tooltip: {
+          backgroundColor: '#2a2a2a',
+          titleColor: '#e0e0e0',
+          bodyColor: '#e0e0e0',
+          borderColor: '#3a3a3a',
+          borderWidth: 1,
+          padding: 12,
+          callbacks: {
+            label: (ctx) => {
+              const total = ctx.dataset.data.reduce((a, b) => a + b, 0);
+              const pct = total > 0 ? (ctx.parsed / total * 100).toFixed(1) : 0;
+              return `${ctx.label}: ${ctx.parsed} (${pct}%)`;
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
+function updateModelChart(data) {
+  if (!data || !data.length) {
+    modelChart.data.labels = [];
+    modelChart.data.datasets[0].data = [];
+    modelChart.update();
+    return;
+  }
+  // Sort by requests desc, take top 10
+  const sorted = [...data].sort((a, b) => b.requests - a.requests);
+  const top = sorted.slice(0, 10);
+  if (sorted.length > 10) {
+    const other = sorted.slice(10).reduce((s, d) => s + d.requests, 0);
+    top.push({ model: '其他', requests: other });
+  }
+  modelChart.data.labels = top.map(d => d.model);
+  modelChart.data.datasets[0].data = top.map(d => d.requests);
+  modelChart.update();
+}
+
+// ── Tables ─────────────────────────────────────────────
+function renderIPTable(data) {
+  const tbody = document.getElementById('ipTableBody');
+  if (!data || !data.length) {
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--dim)">暂无数据</td></tr>';
+    return;
+  }
+  // Sort by requests desc by default, show top 20
+  const sorted = [...data].sort((a, b) => b.requests - a.requests).slice(0, 20);
+  tbody.innerHTML = sorted.map(d => `
+    <tr>
+      <td style="font-family:monospace">${esc(d.ip)}</td>
+      <td>${d.requests}</td>
+      <td style="color:${d.errors > 0 ? 'var(--red)' : 'inherit'}">${d.errors}</td>
+      <td>${d.avgLatency != null ? Math.round(d.avgLatency) + ' ms' : '--'}</td>
+    </tr>
+  `).join('');
+}
+
+function renderKeyTable(data) {
+  const tbody = document.getElementById('keyTableBody');
+  if (!data || !data.length) {
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--dim)">暂无数据</td></tr>';
+    return;
+  }
+  const sorted = [...data].sort((a, b) => b.requests - a.requests);
+  tbody.innerHTML = sorted.map(d => {
+    const errorRate = d.errorRate != null ? d.errorRate.toFixed(1) + '%' : '--';
+    const rateColor = d.errorRate > 10 ? 'var(--red)' : d.errorRate > 5 ? 'var(--yellow)' : 'inherit';
+    return `
+    <tr>
+      <td style="font-family:monospace;font-size:.82rem">${esc(d.key)}</td>
+      <td>${d.requests}</td>
+      <td style="color:${d.errors > 0 ? 'var(--red)' : 'inherit'}">${d.errors}</td>
+      <td style="color:${rateColor}">${errorRate}</td>
+    </tr>`;
+  }).join('');
+}
+
+// ── Table sorting ──────────────────────────────────────
+function setupTableSorting() {
+  document.querySelectorAll('th[data-sort]').forEach(th => {
+    th.addEventListener('click', () => {
+      const table = th.closest('table');
+      const sortKey = th.dataset.sort;
+      const sortType = th.dataset.type;
+
+      // Toggle direction
+      const wasSorted = th.classList.contains('sorted');
+      const currentDir = th.dataset.dir || 'desc';
+      const newDir = wasSorted && currentDir === 'desc' ? 'asc' : 'desc';
+
+      // Clear all sorted in this table
+      table.querySelectorAll('th').forEach(h => {
+        h.classList.remove('sorted');
+        h.querySelector('.sort-icon').textContent = '';
+      });
+      th.classList.add('sorted');
+      th.dataset.dir = newDir;
+      th.querySelector('.sort-icon').textContent = newDir === 'asc' ? ' ▲' : ' ▼';
+
+      // Sort data
+      if (table.id === 'ipTable') {
+        ipData.sort((a, b) => {
+          let va = a[sortKey], vb = b[sortKey];
+          if (sortType === 'number') { va = va ?? 0; vb = vb ?? 0; return newDir === 'asc' ? va - vb : vb - va; }
+          va = String(va || ''); vb = String(vb || '');
+          return newDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
+        });
+        renderIPTable(ipData);
+      } else if (table.id === 'keyTable') {
+        keyData.sort((a, b) => {
+          let va = a[sortKey], vb = b[sortKey];
+          if (sortType === 'number') { va = va ?? 0; vb = vb ?? 0; return newDir === 'asc' ? va - vb : vb - va; }
+          va = String(va || ''); vb = String(vb || '');
+          return newDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
+        });
+        renderKeyTable(keyData);
+      }
+    });
+  });
+}
+
+// ── UI helpers ─────────────────────────────────────────
+function esc(s) {
+  const d = document.createElement('div');
+  d.textContent = s ?? '';
+  return d.innerHTML;
+}
+
+function showToast(msg, type) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'toast ' + type + ' show';
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.className = 'toast', 3000);
+}
+
+function showError(msg) {
+  document.getElementById('errorArea').innerHTML = `<div class="error-msg">${esc(msg)}</div>`;
+}
+
+function clearError() {
+  document.getElementById('errorArea').innerHTML = '';
+}
+</script>
+</body>
+</html>

@@ -9,9 +9,18 @@
   "scripts": {
     "start": "node proxy.js"
   },
-  "keywords": ["proxy", "rate-limit", "model-rotation", "429", "llm"],
+  "keywords": [
+    "proxy",
+    "rate-limit",
+    "model-rotation",
+    "429",
+    "llm"
+  ],
   "license": "MIT",
   "engines": {
     "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0"
   }
 }
