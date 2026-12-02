@@ -44,7 +44,7 @@ Simply run this proxy on a team server, point all members' CLI tools to it, and 
 - **Streaming Support** — Full SSE streaming support, no impact on typing experience
 - **Request Stats Dashboard** — Built-in SQLite stats: request/error counts by day / IP / key / model, visualized at `/stats.html`
 - **Error Log Archiving** — Errors auto-written to `log/error-YYYYMMDD.log` (per-day), easy post-mortem
-- **Zero-Dependency Core** — Proxying itself uses only Node.js built-ins; the optional stats feature needs `better-sqlite3` (auto-installed by `start.sh`)
+- **Zero-Dependency Core** — Proxying itself uses only Node.js built-ins; the optional stats feature needs `sql.js` (auto-installed by `start.sh`)
 
 ## 🎯 Why This Tool?
 
@@ -150,7 +150,7 @@ nohup ./start.sh -d &        # Start in background, log to ./log/llm-proxy.log
 node proxy.js
 ```
 
-> **Auto dependency install:** `start.sh` auto-detects missing dependencies and runs `npm install` (installs `better-sqlite3` for the optional stats feature). If compilation fails it prints platform-specific guidance (Linux: `build-essential` + `python3`; Windows: Build Tools; macOS: Xcode CLT).
+> **Auto dependency install:** `start.sh` auto-detects missing dependencies and runs `npm install` (installs `sql.js` for the optional stats feature). sql.js is pure JavaScript/WebAssembly — no native compilation, and no GitHub access needed to download binaries.
 
 > **Auto log rotation:** Log files are automatically archived with a timestamp when exceeding 200MB (e.g. `llm-proxy-20260618-193000.log`), and a fresh log file is started. Errors are additionally written to `log/error-YYYYMMDD.log` (per-day).
 
@@ -466,7 +466,7 @@ The proxy includes a SQLite-backed request statistics system for tracking team u
 
 **🔒 Privacy protection:** The stats page shares the `admin-password` with config saving. First view requires the password; it's stored only in `sessionStorage` (cleared when the tab closes). Stats APIs (`/api/stats/*`) are password-protected too, preventing direct calls that bypass the frontend.
 
-> **Note:** The stats feature depends on `better-sqlite3`. If it's missing or fails to compile, the proxy degrades to a no-stats mode and keeps proxying normally (stats never block forwarding).
+> **Note:** The stats feature depends on `sql.js`. If it's missing, the proxy degrades to a no-stats mode and keeps proxying normally (stats never block forwarding).
 
 ## Team Deployment
 
@@ -558,7 +558,7 @@ Changes to `config.json` take effect immediately — no restart needed.
 ### 2026-12-01
 
 - **📊 Added request stats dashboard**:
-  - SQLite (`better-sqlite3`) request statistics, persisted to `data/stats.db`
+  - SQLite (`sql.js`) request statistics, persisted to `data/stats.db`
   - Dimensions: daily summary, by IP, by API key (masked), by model
   - Visual dashboard `/stats.html`: summary cards, daily trend chart, model pie chart, sortable tables
   - Date range filter (default last 7 days), 60s auto-refresh

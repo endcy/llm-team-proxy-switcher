@@ -429,17 +429,46 @@ function resolveTarget(config, format) {
 
   // All targets cooled — find earliest recovery
   let earliest = Infinity;
+  let earliestKey = null;
   for (const [key, expiry] of state.cooldowns) {
-    if (expiry > now && expiry < earliest) earliest = expiry;
+    if (expiry > now && expiry < earliest) {
+      earliest = expiry;
+      earliestKey = key;
+    }
   }
   if (earliest !== Infinity) {
     const waitSec = Math.ceil((earliest - now) / 1000);
     log('warn', `All ${format} targets in cooldown. Earliest recovery in ${waitSec}s`);
   }
 
+  // Fallback: every target is cooled. Return the earliest-recovering target —
+  // it will become usable soonest, so failover can schedule a retry against it
+  // (see retryWithTarget's cooldown-wait) rather than surfacing the error and
+  // interrupting the task.
+  if (earliestKey) {
+    const earliestTarget = targets.find(t => t.key === earliestKey);
+    if (earliestTarget) return earliestTarget;
+  }
+
   // Fallback: return first target, let it fail naturally
   return targets[0] || null;
 }
+
+/**
+ * Milliseconds until the given target's cooldown expires (0 if not cooling).
+ */
+function getCooldownDelayMs(targetKey) {
+  const expiry = state.cooldowns.get(targetKey) || 0;
+  const remaining = expiry - Date.now();
+  return remaining > 0 ? remaining : 0;
+}
+
+/**
+ * Upper bound on how long we'll hold a client connection waiting for a cooled
+ * target to recover. Beyond this the client (Claude Code / agent) likely times
+ * out anyway, so we surface the error instead of hanging forever.
+ */
+const MAX_COOLDOWN_WAIT_MS = 120 * 1000;
 
 /** Detect request format from URL path */
 function detectFormat(reqUrl) {
@@ -2588,6 +2617,9 @@ function stripAnthropicOnlyFields(parsed) {
       removed = true;
     }
   }
+  // Convert Anthropic thinking content-blocks → OpenAI reasoning_content so the
+  // multi-turn round-trip survives the LiteLLM/vLLM Anthropic→OpenAI translation.
+  convertAnthropicThinkingToReasoning(parsed);
   if (removed) {
     log('warn', 'Stripped Anthropic-only fields for OpenAI-format model (stop_sequences/top_k/thinking) — reasoning_content preserved');
   }
@@ -2597,6 +2629,57 @@ function stripAnthropicOnlyFields(parsed) {
     if (withReasoning.length > 0) {
       log('debug', `stripAnthropicOnlyFields: ${withReasoning.length} assistant message(s) retain reasoning_content`);
     }
+  }
+}
+
+/**
+ * Convert Anthropic-style `thinking` content blocks on assistant messages into
+ * OpenAI-style `reasoning_content` fields.
+ *
+ * Claude Code sends assistant turns as content blocks, where extended thinking
+ * lives in `{"type":"thinking","thinking":"…"}` blocks.  When an Anthropic-format
+ * request is failed over to an OpenAI-only thinking model (e.g. DeepSeek V4
+ * behind a LiteLLM/vLLM gateway), that gateway's Anthropic→OpenAI translation
+ * does NOT map thinking blocks onto `reasoning_content`.  The model then rejects
+ * the multi-turn request with "The `reasoning_content` in the thinking mode must
+ * be passed back to the API."
+ *
+ * This moves the thinking text onto `reasoning_content` (and drops the block from
+ * `content`, which the OpenAI format does not understand), so the round-trip is
+ * preserved regardless of how the upstream gateway translates the body.
+ */
+function convertAnthropicThinkingToReasoning(parsed) {
+  if (!parsed || !Array.isArray(parsed.messages)) return;
+  let converted = 0;
+  for (const msg of parsed.messages) {
+    if (msg.role !== 'assistant' || !Array.isArray(msg.content)) continue;
+    // Collect thinking text from thinking / reasoning blocks
+    const thinkingParts = [];
+    const remainingBlocks = [];
+    for (const block of msg.content) {
+      if (block && typeof block === 'object' &&
+          (block.type === 'thinking' || block.type === 'reasoning') &&
+          typeof block.thinking === 'string') {
+        thinkingParts.push(block.thinking);
+        // Drop the block — the OpenAI wire format has no such content type
+      } else {
+        remainingBlocks.push(block);
+      }
+    }
+    if (thinkingParts.length > 0) {
+      const thinkingText = thinkingParts.join('\n');
+      // Prefer existing reasoning_content; append our extracted thinking otherwise.
+      if (msg.reasoning_content) {
+        // Already present — keep it, nothing to do
+      } else {
+        msg.reasoning_content = thinkingText;
+      }
+      msg.content = remainingBlocks;
+      converted++;
+    }
+  }
+  if (converted > 0) {
+    log('warn', `Converted Anthropic thinking blocks → reasoning_content on ${converted} assistant message(s)`);
   }
 }
 
@@ -2854,6 +2937,21 @@ function stripImageContent(body, config) {
 
 /** Retry the request with a different target (provider + model) */
 function retryWithTarget(clientReq, clientRes, body, originalModel, newTarget, config, attempt, isResponsesApi, modifiedUrl) {
+  // If the chosen target is still cooling down (e.g. all other targets are in
+  // cooldown and resolveTarget returned the earliest-recovering one), hold the
+  // client connection open and retry once it recovers. This is what keeps an
+  // agent task alive during a provider-wide rate-limit burst instead of surfacing
+  // the 429 and interrupting it. Capped so we don't hang past the client's timeout.
+  const delayMs = getCooldownDelayMs(newTarget.key);
+  if (delayMs > 0) {
+    if (delayMs > MAX_COOLDOWN_WAIT_MS) {
+      log('warn', `Target ${targetLabel(newTarget, config)} recovers in ${Math.ceil(delayMs / 1000)}s — beyond ${MAX_COOLDOWN_WAIT_MS / 1000}s wait cap; retrying anyway`);
+    } else {
+      log('recovery', `Holding ${Math.ceil(delayMs / 1000)}s until ${targetLabel(newTarget, config)} recovers, then retrying…`);
+      setTimeout(() => retryWithTarget(clientReq, clientRes, body, originalModel, newTarget, config, attempt, isResponsesApi, modifiedUrl), delayMs + 100);
+      return;
+    }
+  }
   let parsed;
   try {
     parsed = JSON.parse(body.toString('utf-8'));

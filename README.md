@@ -45,7 +45,7 @@
 - **流式响应支持** — 完整支持 SSE streaming，不影响打字体验
 - **请求统计面板** — 内置 SQLite 统计，按日 / IP / Key / 模型统计请求量与错误量，可视化仪表盘（`/stats.html`）
 - **错误日志归档** — 请求报错自动写入独立错误日志 `log/error-YYYYMMDD.log`（按天归档），便于事后排查
-- **核心零依赖** — 代理转发本身只用 Node.js 内置模块；可选统计功能需 `better-sqlite3`（`start.sh` 会自动 `npm install`）
+- **核心零依赖** — 代理转发本身只用 Node.js 内置模块；可选统计功能需 `sql.js`（`start.sh` 会自动 `npm install`）
 
 
 ## 🎯 为什么需要这个工具？
@@ -238,7 +238,7 @@ nohup ./start.sh -d &        # 后台启动，日志输出到 ./log/llm-proxy.lo
 node proxy.js
 ```
 
-> **依赖自动安装：** `start.sh` 会在首次运行时自动检测并执行 `npm install`（安装 `better-sqlite3` 用于可选统计功能）。若编译失败会给出平台相关提示（Linux 需 `build-essential` + `python3`，Windows 需 Build Tools，macOS 需 Xcode CLT）。
+> **依赖自动安装：** `start.sh` 会在首次运行时自动检测并执行 `npm install`（安装 `sql.js` 用于可选统计功能）。sql.js 为纯 JavaScript/WebAssembly 实现，无需本地编译，也不会访问 GitHub 下载二进制。
 
 > **日志自动归档：** 日志文件超过 200MB 时自动归档为带时间戳的文件（如 `llm-proxy-20260618-193000.log`），当前日志重新开始写入。请求报错会额外写入 `log/error-YYYYMMDD.log`（按天归档）。
 
@@ -666,7 +666,7 @@ curl http://127.0.0.1:9982/
 
 **🔒 隐私保护：** 统计页面与「保存配置」共用 `admin-password` 管理员密码。首次查看时需输入密码，密码仅存于当前浏览器标签页（`sessionStorage`），关闭标签页即失效。统计 API（`/api/stats/*`）同样受密码保护，防止绕过前端直接调用。
 
-> **说明：** 统计功能依赖 `better-sqlite3`。若该依赖未安装或编译失败，代理会降级为无统计模式继续正常转发（不会影响代理核心功能），并在启动日志中提示。
+> **说明：** 统计功能依赖 `sql.js`。若该依赖未安装，代理会降级为无统计模式继续正常转发（不会影响代理核心功能），并在启动日志中提示。
 
 ## 团队部署
 
@@ -726,7 +726,7 @@ curl http://127.0.0.1:9982/
 ### 2026-12-01
 
 - **📊 新增请求统计面板**：
-  - 基于 SQLite（`better-sqlite3`）的请求统计，数据持久化到 `data/stats.db`
+  - 基于 SQLite（`sql.js`）的请求统计，数据持久化到 `data/stats.db`
   - 统计维度：每日汇总、按 IP、按 API Key（脱敏）、按模型
   - 可视化仪表盘 `/stats.html`：汇总卡片、每日趋势图、模型分布饼图、可排序表格
   - 支持日期范围筛选（默认最近 7 天），60 秒自动刷新
