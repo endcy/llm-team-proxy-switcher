@@ -100,6 +100,13 @@ a:hover{color:#60a5fa}
 .cli-file{color:var(--muted);font-size:.8rem;margin-bottom:.4rem}
 .cli-notes{color:var(--dim);font-size:.82rem;line-height:1.5}
 
+/* ── Image thumbnail & lightbox ────── */
+.cli-thumb{display:block;margin:.75rem 0;max-width:320px;border-radius:var(--radius);border:1px solid var(--border);cursor:zoom-in;transition:border-color .2s,transform .2s}
+.cli-thumb:hover{border-color:var(--primary);transform:scale(1.02)}
+.lightbox{display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.85);align-items:center;justify-content:center;cursor:zoom-out;padding:2rem}
+.lightbox.active{display:flex}
+.lightbox img{max-width:90vw;max-height:90vh;border-radius:var(--radius);box-shadow:0 8px 32px rgba(0,0,0,.5)}
+
 /* ── Footer ────────────────────────── */
 .footer{text-align:center;padding:2rem 0;color:var(--muted);font-size:.8rem;border-top:1px solid var(--border);margin-top:2rem}
 </style>
@@ -190,16 +197,9 @@ a:hover{color:#60a5fa}
     </div>
   </section>
 
-  <section class="code-section">
-    <h3>Quick Start</h3>
-    <div class="code-block"><span class="cmt"># 1. 编辑配置</span>
-<span class="kw">Edit</span> config.json <span class="cmt">← 或通过上方 [Config] 按钮在 Web 界面编辑</span>
-
-<span class="cmt"># 2. 设置 Claude Code 走代理</span>
-<span class="kw">export</span> ANTHROPIC_BASE_URL=http://127.0.0.1:9982
-
-<span class="cmt"># 3. 启动代理</span>
-<span class="kw">node</span> proxy.js</div>
+  <section class="cli-section" id="cliSection">
+    <h3>CLI Setup Guide</h3>
+    <div class="cli-grid" id="cliList">Loading...</div>
   </section>
 
   <section class="providers-section" id="providersSection">
@@ -207,9 +207,9 @@ a:hover{color:#60a5fa}
     <div id="providersList">Loading...</div>
   </section>
 
-  <section class="cli-section" id="cliSection">
-    <h3>CLI Setup Guide</h3>
-    <div class="cli-grid" id="cliList">Loading...</div>
+  <section class="code-section">
+    <h3>Proxy Quick Start</h3>
+    <div class="code-block" id="quickStartBlock">Loading...</div>
   </section>
 
 </main>
@@ -276,6 +276,9 @@ async function loadCliSetup() {
       const configBlock = cli.config
         ? `<div class="cli-config"><pre><code>${esc(cli.config)}</code></pre></div>`
         : '';
+      const imageBlock = cli.image
+        ? `<img class="cli-thumb" src="${esc(cli.image)}" alt="${esc(cli.name)} example" onclick="openLightbox(event, this.src)">`
+        : '';
       return `
         <div class="cli-card">
           <div class="cli-card-header">
@@ -284,6 +287,7 @@ async function loadCliSetup() {
           </div>
           <div class="cli-env">${envLines}</div>
           ${configBlock}
+          ${imageBlock}
           <div class="cli-file">Config: ${esc(cli.configFile)}</div>
           <div class="cli-notes">${esc(cli.notes)}</div>
         </div>
@@ -297,7 +301,43 @@ async function loadCliSetup() {
 
 loadStatus();
 loadCliSetup();
+loadQuickStart();
 setInterval(loadStatus, 5000);
+
+async function loadQuickStart() {
+  try {
+    const res = await fetch('/api/cli-setup');
+    const data = await res.json();
+    const proxyUrl = data['claude-code'] ? data['claude-code'].env.ANTHROPIC_BASE_URL : 'http://127.0.0.1:9982';
+    document.getElementById('quickStartBlock').innerHTML =
+      `<span class="cmt"># 1. 编辑配置</span>\n` +
+      `<span class="kw">Edit</span> config.json <span class="cmt">← 或通过上方 [Config] 按钮在 Web 界面编辑</span>\n\n` +
+      `<span class="cmt"># 2. 启动代理</span>\n` +
+      `<span class="kw">node</span> proxy.js\n\n` +
+      `<span class="cmt"># 3. 智能体配置 BaseURL（参考上方 CLI Setup Guide）</span>\n` +
+      `<span class="kw">export</span> ANTHROPIC_BASE_URL=<span class="str">${esc(proxyUrl)}</span>`;
+  } catch (err) {
+    document.getElementById('quickStartBlock').innerHTML =
+      `<span class="cmt"># 无法加载代理地址，请确认代理正在运行</span>`;
+  }
+}
+
+function openLightbox(e, src) {
+  e.stopPropagation();
+  const lb = document.getElementById('lightbox');
+  document.getElementById('lightboxImg').src = src;
+  lb.classList.add('active');
+}
+document.addEventListener('click', function(e) {
+  const lb = document.getElementById('lightbox');
+  if (lb && lb.classList.contains('active')) {
+    lb.classList.remove('active');
+  }
+});
 </script>
+
+<div class="lightbox" id="lightbox">
+  <img id="lightboxImg" src="" alt="Preview">
+</div>
 </body>
 </html>

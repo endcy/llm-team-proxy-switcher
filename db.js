@@ -264,6 +264,14 @@ async function init(pathArg) {
     db.run('CREATE INDEX IF NOT EXISTS idx_key_date ON key_daily_stats(date, key_masked, requests, errors)');
     db.run('CREATE INDEX IF NOT EXISTS idx_model_date ON model_daily_stats(date, model, requests, errors)');
 
+    // Data migration: an earlier bug passed too few params to the key/model
+    // upserts, so `errors = errors + NULL` could set the column to NULL on the
+    // second+ write for a given key/model. NULL errors break SUM(errors) in the
+    // stats queries. Coalesce any lingering NULLs back to 0 (idempotent).
+    db.run('UPDATE key_daily_stats SET errors = 0 WHERE errors IS NULL');
+    db.run('UPDATE model_daily_stats SET errors = 0 WHERE errors IS NULL');
+    db.run('UPDATE ip_daily_stats SET errors = 0 WHERE errors IS NULL');
+
     // Persist the (possibly newly created) schema so a crash before
     // the first flush doesn't leave the file missing entirely.
     saveToDisk();
@@ -348,9 +356,9 @@ function flush() {
         item.error, item.latency
       ]);
 
-      db.run(SQL_UPSERT_KEY, [item.date, item.key_masked, item.error]);
+      db.run(SQL_UPSERT_KEY, [item.date, item.key_masked, item.error, item.error]);
 
-      db.run(SQL_UPSERT_MODEL, [item.date, item.model, item.error]);
+      db.run(SQL_UPSERT_MODEL, [item.date, item.model, item.error, item.error]);
     }
 
     db.run('COMMIT');

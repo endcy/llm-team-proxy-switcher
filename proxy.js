@@ -886,6 +886,22 @@ function getFirstModel(config) {
 
 function getCliSetupData(proxyUrl, defaultModel) {
   return {
+    'workbuddy': {
+      name: 'WorkBuddy',
+      status: 'supported',
+      icon: '🟢',
+      env: {
+        '供应商': '选择 自定义',
+        '接口地址 (API Base URL)': proxyUrl,
+        'API Key': '填写工号',
+        '模型名称': 'deepseek-proxy / qwen-proxy / gml-proxy 等（任意填写或具体模型名）',
+        '高级配置': '工具调用、图片输入、思考模式、允许关闭思考',
+        '输入 (Max Tokens)': '1024000（使用最大上下文）',
+      },
+      configFile: 'WorkBuddy Settings',
+      notes: '其他配置保持默认或留空即可。',
+      image: '/.assets/ex-workbuddy.png',
+    },
     'claude-code': {
       name: 'Claude Code',
       status: 'supported',
@@ -941,17 +957,6 @@ wire_api = "responses"
       },
       configFile: '~/.openclaw/openclaw.json',
       notes: 'Coding Plan keys require "api": "anthropic-messages". Proxy strips provider prefixes (bailian/qwen3.7-plus → qwen3.7-plus), replaces API keys, and routes OpenAI format (/v1/chat/completions) to openai-base-url.',
-    },
-    'workbuddy': {
-      name: 'WorkBuddy',
-      status: 'supported',
-      icon: '',
-      env: {
-        'API Base URL': proxyUrl,
-        'API Key': 'dummy (any non-empty value)',
-      },
-      configFile: 'WorkBuddy Settings',
-      notes: 'Sends OpenAI format (/v1/chat/completions). Proxy auto-routes to openai-base-url. Just set the base URL to the proxy address.',
     },
     'generic': {
       name: 'Any OpenAI / Anthropic CLI',
@@ -1150,6 +1155,16 @@ const server = http.createServer((req, res) => {
         return sendJSON(res, 200, db.getModelStats(start, end));
       }
       return sendJSON(res, 404, { error: 'Unknown stats endpoint' });
+    }
+
+    // Static assets from .assets/ directory
+    if (pathname.startsWith('/.assets/')) {
+      const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, '');
+      const filePath = path.join(PROXY_DIR, safePath);
+      const assetsDir = path.join(PROXY_DIR, '.assets');
+      if (filePath.startsWith(assetsDir)) {
+        return serveStaticFile(res, filePath);
+      }
     }
 
     // Other static files from public/

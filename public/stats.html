@@ -8,36 +8,36 @@
 <style>
 *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
 :root{
-  --bg:#1a1a1a;--surface:#222;--card:#2a2a2a;
-  --border:#3a3a3a;--primary:#00d4ff;--primary-dim:#0099cc;
-  --green:#00ff88;--red:#ff4444;--yellow:#ffaa00;
-  --text:#e0e0e0;--dim:#999;--muted:#666;
+  --bg:#0b1120;--surface:#151d30;--card:#1a2340;
+  --border:#2a3555;--primary:#3b82f6;--primary-dim:#2563eb;
+  --green:#10b981;--red:#ef4444;--yellow:#f59e0b;
+  --text:#e2e8f0;--dim:#94a3b8;--muted:#64748b;
   --radius:10px;
 }
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);line-height:1.6;min-height:100vh}
 a{color:var(--primary);text-decoration:none;transition:color .2s}
-a:hover{color:#33ddff}
+a:hover{color:#60a5fa}
 
 /* Header */
-.header{background:linear-gradient(135deg,#0f0f0f 0%,#1a1a1a 50%,#0f0f0f 100%);border-bottom:1px solid var(--border);padding:1.5rem 0}
-.header-inner{max-width:1200px;margin:0 auto;padding:0 1.5rem;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1rem}
+.header{background:linear-gradient(135deg,#0f172a 0%,#1e293b 50%,#0f172a 100%);border-bottom:1px solid var(--border);padding:2rem 0}
+.header-inner{max-width:960px;margin:0 auto;padding:0 1.5rem;display:flex;align-items:center;justify-content:space-between}
 .logo{display:flex;align-items:center;gap:.75rem}
-.logo-icon{width:40px;height:40px;background:linear-gradient(135deg,var(--primary),#0088cc);border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:1.3rem;font-weight:700;color:#fff}
+.logo-icon{width:40px;height:40px;background:linear-gradient(135deg,var(--primary),#8b5cf6);border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:1.3rem;font-weight:700;color:#fff}
 .logo h1{font-size:1.3rem;font-weight:700;letter-spacing:-.02em}
 .logo span{color:var(--dim);font-size:.8rem;font-weight:400}
-.nav{display:flex;gap:.75rem;align-items:center}
+.nav{display:flex;gap:1rem;align-items:center}
 .nav a{padding:.5rem 1rem;border-radius:var(--radius);font-size:.9rem;color:var(--dim);transition:all .2s}
 .nav a:hover,.nav a.active{color:var(--text);background:var(--card)}
 
 /* Container */
-.container{max-width:1200px;margin:0 auto;padding:2rem 1.5rem}
+.container{max-width:960px;margin:0 auto;padding:2rem 1.5rem}
 
 /* Controls */
 .controls{display:flex;align-items:center;gap:1rem;margin-bottom:1.5rem;flex-wrap:wrap}
 .controls label{color:var(--dim);font-size:.9rem}
 .controls input[type="date"]{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.5rem .75rem;font-size:.88rem;outline:none;font-family:inherit}
-.controls input[type="date"]:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(0,212,255,.15)}
-.range-hint{color:var(--primary);font-size:.82rem;font-weight:600;background:rgba(0,212,255,.1);border:1px solid rgba(0,212,255,.25);border-radius:999px;padding:.3rem .75rem;white-space:nowrap}
+.controls input[type="date"]:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(59,130,246,.15)}
+.range-hint{color:var(--primary);font-size:.82rem;font-weight:600;background:rgba(59,130,246,.1);border:1px solid rgba(59,130,246,.25);border-radius:999px;padding:.3rem .75rem;white-space:nowrap}
 
 /* Password modal (protects internal statistics) */
 .modal-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.75);display:none;align-items:center;justify-content:center;z-index:1000;backdrop-filter:blur(3px)}
@@ -46,13 +46,13 @@ a:hover{color:#33ddff}
 .modal-box h3{font-size:1.1rem;font-weight:700;margin-bottom:.4rem;color:var(--text);display:flex;align-items:center;gap:.5rem}
 .modal-box p{font-size:.84rem;color:var(--dim);margin-bottom:1.25rem}
 .modal-box input[type=password]{width:100%;padding:.6rem .85rem;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;font-size:.95rem;margin-bottom:1.1rem;outline:none;font-family:inherit}
-.modal-box input[type=password]:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(0,212,255,.2)}
+.modal-box input[type=password]:focus{border-color:var(--primary);box-shadow:0 0 0 2px rgba(59,130,246,.2)}
 .modal-actions{display:flex;gap:.6rem;justify-content:flex-end}
 .modal-box .btn-secondary{background:var(--surface);color:var(--dim);border:1px solid var(--border)}
 .modal-box .btn-secondary:hover{color:var(--text);border-color:var(--dim)}
 .btn{padding:.5rem 1.25rem;border-radius:8px;font-size:.88rem;font-weight:600;border:none;cursor:pointer;transition:all .2s;display:inline-flex;align-items:center;gap:.4rem}
 .btn-primary{background:var(--primary);color:#000}
-.btn-primary:hover{background:#33ddff}
+.btn-primary:hover{background:var(--primary-dim)}
 .btn-secondary{background:var(--surface);color:var(--dim);border:1px solid var(--border)}
 .btn-secondary:hover{color:var(--text);border-color:var(--dim)}
 .btn:disabled{opacity:.5;cursor:not-allowed}
@@ -90,7 +90,7 @@ th.sorted .sort-icon{opacity:1}
 td{padding:.75rem 1rem;border-bottom:1px solid var(--border);color:var(--text)}
 tbody tr{transition:background .2s}
 tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
-tbody tr:hover{background:rgba(0,212,255,.05)}
+tbody tr:hover{background:rgba(59,130,246,.05)}
 
 /* Grid layout for charts */
 .charts-grid{display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;margin-bottom:1.5rem}
@@ -135,14 +135,14 @@ tbody tr:hover{background:rgba(0,212,255,.05)}
       <div class="logo-icon">L</div>
       <div>
         <h1>llm-team-proxy-switcher</h1>
-        <span>请求统计面板</span>
+        <span>Team LLM Proxy — Auto Provider/Model Switching</span>
       </div>
     </div>
     <nav class="nav">
       <a href="/">Home</a>
-      <a href="/config.html">Config</a>
       <a href="/stats.html" class="active">Stats</a>
-      <a href="https://github.com/endcy/llm-team-proxy-switcher" target="_blank">GitHub</a>
+      <a href="/config.html">Config</a>
+      <a href="https://github.com/endcy/llm-team-proxy-switcher" target="_blank" title="GitHub">GitHub</a>
     </nav>
   </div>
 </header>
@@ -502,8 +502,8 @@ function initDailyChart() {
         {
           label: '成功',
           data: [],
-          borderColor: '#00ff88',
-          backgroundColor: 'rgba(0,255,136,.1)',
+          borderColor: '#10b981',
+          backgroundColor: 'rgba(16,185,129,.1)',
           fill: true,
           tension: .3,
           pointRadius: 4,
@@ -512,8 +512,8 @@ function initDailyChart() {
         {
           label: '错误',
           data: [],
-          borderColor: '#ff4444',
-          backgroundColor: 'rgba(255,68,68,.1)',
+          borderColor: '#ef4444',
+          backgroundColor: 'rgba(239,68,68,.1)',
           fill: true,
           tension: .3,
           pointRadius: 4,
@@ -561,9 +561,9 @@ function updateDailyChart(data) {
 function initModelChart() {
   const ctx = document.getElementById('modelChart').getContext('2d');
   const colors = [
-    '#00d4ff','#00ff88','#ff4444','#ffaa00','#aa55ff',
-    '#ff6699','#00ccaa','#ff8800','#5588ff','#ff55aa',
-    '#44ddcc','#ddaa44','#7766ff','#ff7744','#44ff88',
+    '#3b82f6','#10b981','#ef4444','#f59e0b','#8b5cf6',
+    '#ec4899','#14b8a6','#f97316','#6366f1','#e879f9',
+    '#2dd4bf','#eab308','#a78bfa','#fb923c','#34d399',
   ];
   modelChart = new Chart(ctx, {
     type: 'doughnut',
