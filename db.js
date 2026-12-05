@@ -56,6 +56,34 @@ const SQL_UPSERT_MODEL = `
     requests = requests + 1,
     errors = errors + ?`;
 
+// Error-only upserts: increment errors WITHOUT incrementing requests.
+// Used for intermediate retry failures (429, timeout, connection error) where
+// the proxy eventually succeeds — we want to track that the upstream error
+// happened, but the client request count should reflect the single client call.
+const SQL_UPSERT_KEY_ERROR_ONLY = `
+  INSERT INTO key_daily_stats (date, key_masked, requests, errors)
+  VALUES (?, ?, 0, 1)
+  ON CONFLICT(date, key_masked) DO UPDATE SET
+    errors = errors + 1`;
+
+const SQL_UPSERT_MODEL_ERROR_ONLY = `
+  INSERT INTO model_daily_stats (date, model, requests, errors)
+  VALUES (?, ?, 0, 1)
+  ON CONFLICT(date, model) DO UPDATE SET
+    errors = errors + 1`;
+
+const SQL_UPSERT_IP_ERROR_ONLY = `
+  INSERT INTO ip_daily_stats (date, ip, requests, errors, total_latency_ms)
+  VALUES (?, ?, 0, 1, 0)
+  ON CONFLICT(date, ip) DO UPDATE SET
+    errors = errors + 1`;
+
+const SQL_UPSERT_DAILY_ERROR_ONLY = `
+  INSERT INTO daily_stats (date, total_requests, success_count, error_count, total_latency_ms)
+  VALUES (?, 0, 0, 1, 0)
+  ON CONFLICT(date) DO UPDATE SET
+    error_count = error_count + 1`;
+
 const SQL_SELECT_DAILY = `
   SELECT
     date,
@@ -332,6 +360,38 @@ function recordRequest({ ip, model, key, status, latencyMs }) {
 }
 
 /**
+ * Record an upstream error WITHOUT incrementing request counts.
+ * Called for intermediate retry failures (429, timeout, connection error) where
+ * the proxy may eventually succeed. This ensures errors are visible in stats
+ * even when the client request ultimately succeeds.
+ * @param {Object} params
+ * @param {string} params.ip - Client IP address
+ * @param {string} params.model - Model name
+ * @param {string} params.key - API key (will be masked)
+ */
+function recordError({ ip, model, key }) {
+  if (!isInitialized) return;
+
+  const date = getCurrentDate();
+  const keyMasked = maskKey(key);
+
+  requestQueue.push({
+    date,
+    ip,
+    model: model || 'unknown',
+    key_masked: keyMasked,
+    success: 0,
+    error: 1,
+    latency: 0,
+    errorOnly: true   // flag for flush to use error-only SQL
+  });
+
+  if (requestQueue.length >= FLUSH_THRESHOLD) {
+    flush();
+  }
+}
+
+/**
  * Flush queued requests to database in a single transaction,
  * then persist to disk.
  */
@@ -346,19 +406,27 @@ function flush() {
     db.run('BEGIN TRANSACTION');
 
     for (const item of batch) {
-      db.run(SQL_UPSERT_DAILY, [
-        item.date, item.success, item.error, item.latency,
-        item.success, item.error, item.latency
-      ]);
+      if (item.errorOnly) {
+        // Error-only: increment errors WITHOUT incrementing requests
+        db.run(SQL_UPSERT_DAILY_ERROR_ONLY, [item.date]);
+        db.run(SQL_UPSERT_IP_ERROR_ONLY, [item.date, item.ip]);
+        db.run(SQL_UPSERT_KEY_ERROR_ONLY, [item.date, item.key_masked]);
+        db.run(SQL_UPSERT_MODEL_ERROR_ONLY, [item.date, item.model]);
+      } else {
+        db.run(SQL_UPSERT_DAILY, [
+          item.date, item.success, item.error, item.latency,
+          item.success, item.error, item.latency
+        ]);
 
-      db.run(SQL_UPSERT_IP, [
-        item.date, item.ip, item.error, item.latency,
-        item.error, item.latency
-      ]);
+        db.run(SQL_UPSERT_IP, [
+          item.date, item.ip, item.error, item.latency,
+          item.error, item.latency
+        ]);
 
-      db.run(SQL_UPSERT_KEY, [item.date, item.key_masked, item.error, item.error]);
+        db.run(SQL_UPSERT_KEY, [item.date, item.key_masked, item.error, item.error]);
 
-      db.run(SQL_UPSERT_MODEL, [item.date, item.model, item.error, item.error]);
+        db.run(SQL_UPSERT_MODEL, [item.date, item.model, item.error, item.error]);
+      }
     }
 
     db.run('COMMIT');
@@ -534,6 +602,7 @@ function close() {
 module.exports = {
   init,
   recordRequest,
+  recordError,
   flush,
   getDailyStats,
   getIpStats,

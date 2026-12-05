@@ -1799,6 +1799,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
           if (next) {
             log('retry', `Retrying with ${targetLabel(next, config)}...`);
             log('info', `  Now: ${targetDetails(next)}`);
+            db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
             retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
             return;
           }
@@ -1815,12 +1816,14 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
             if (next) {
               log('retry', `Retrying with ${targetLabel(next, config)}...`);
               log('info', `  Now: ${targetDetails(next)}`);
+              db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
               retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
               return;
             }
           } else {
             log('warn', `${targetLabel(target, config)} → 401 Unauthorized (retry ${count401}/${MAX_401_RETRIES})`);
             // Retry with same target
+            db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
             retryWithTarget(clientReq, clientRes, body, originalModel, target, config, attempt, isResponsesApi, modifiedUrl);
             return;
           }
@@ -1878,6 +1881,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
             if (next) {
               log('warn', `[compat-failover] Compatibility error ${statusCode} from ${targetLabel(target, config)} — failing over to ${targetLabel(next, config)}`);
               log('info', `  Error detail: ${errText.slice(0, 300)}`);
+              db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
               retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
               return;
             }
@@ -1897,6 +1901,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
           if (next) {
             log('error', `Upstream error ${statusCode} from ${targetLabel(target, config)} — failing over to ${targetLabel(next, config)}`);
             log('info', `  Error detail: ${errText.slice(0, 300)}`);
+            db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
             retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
             return;
           }
@@ -1963,6 +1968,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
       const next = resolveTarget(config, detectFormat(clientReq.url));
       if (next) {
         log('retry', `Connection failed, retrying with ${targetLabel(next, config)}...`);
+        db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
         retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
         return;
       }
@@ -1985,6 +1991,7 @@ function proxyToUpstream(clientReq, clientRes, body, originalModel, target, conf
       const next = resolveTarget(config, detectFormat(clientReq.url));
       if (next) {
         log('retry', `Timeout, retrying with ${targetLabel(next, config)}...`);
+        db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
         retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
         return;
       }
@@ -2022,6 +2029,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
       if (next) {
         log('retry', `Stream got 429, retrying with ${targetLabel(next, config)}...`);
         log('info', `  Now: ${targetDetails(next)}`);
+        db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
         retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
         return;
       }
@@ -2046,12 +2054,14 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
         if (next) {
           log('retry', `Stream got 401, retrying with ${targetLabel(next, config)}...`);
           log('info', `  Now: ${targetDetails(next)}`);
+          db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
           retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
           return;
         }
       } else {
         log('warn', `${targetLabel(target, config)} → 401 Unauthorized (retry ${count401}/${MAX_401_RETRIES}, stream)`);
         // Retry with same target
+        db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
         retryWithTarget(clientReq, clientRes, body, originalModel, target, config, attempt, isResponsesApi, modifiedUrl);
         return;
       }
@@ -2105,6 +2115,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
         const next = resolveTarget(config, detectFormat(clientReq.url));
         if (next) {
           log('retry', `Stream error 400, retrying with ${targetLabel(next, config)}...`);
+          db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
           retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
           return;
         }
@@ -2136,6 +2147,7 @@ function handleSSEResponse(upstreamRes, clientReq, clientRes, body, originalMode
             log('warn', `[compat-failover/stream] Compatibility error ${upstreamRes.statusCode} — failing over to ${targetLabel(next, config)}`);
           }
           log('retry', `Stream error ${upstreamRes.statusCode}, retrying with ${targetLabel(next, config)}...`);
+          db.recordError({ ip: getSourceIp(clientReq), model: target.model, key: target.apiKey });
           retryWithTarget(clientReq, clientRes, body, originalModel, next, config, attempt, isResponsesApi, modifiedUrl);
           return;
         }
